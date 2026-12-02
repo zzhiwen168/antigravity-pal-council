@@ -577,24 +577,31 @@
             <label class="field">
               <span>GPT / 自定义接口全局思考强度 (<code>DEFAULT_REASONING_EFFORT</code>)</span>
               <select id="env-DEFAULT_REASONING_EFFORT">
-                <option value="">跟随各工具默认（codereview=high，chat/consensus=medium）</option>
-                <option value="low">low（快速轻量）</option>
-                <option value="medium">medium（均衡日常）</option>
+                <option value="xhigh">xhigh（默认推荐 · 超高深度）</option>
                 <option value="high">high（深度分析）</option>
-                <option value="xhigh">xhigh（超高深度）</option>
                 <option value="max">max（极限预算）</option>
+                <option value="medium">medium（均衡日常）</option>
+                <option value="low">low（快速轻量）</option>
                 <option value="minimal">minimal（极简推理）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>思考档位生效策略 (<code>REASONING_EFFORT_POLICY</code>)</span>
+              <select id="env-REASONING_EFFORT_POLICY">
+                <option value="floor">不低于配置档位（推荐：防止 Agent 擅自降档到 low/medium，允许升档到 max）</option>
+                <option value="lock">强制锁定配置档位（始终按设定档位调用，忽略单次参数）</option>
+                <option value="override">允许单次调用自由覆盖（Agent 可自行降档到 low/medium）</option>
               </select>
             </label>
             <label class="field">
               <span>ThinkDeep 思考强度 (<code>DEFAULT_THINKING_MODE_THINKDEEP</code>)</span>
               <select id="env-DEFAULT_THINKING_MODE_THINKDEEP">
-                <option value="minimal">minimal</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high（推荐）</option>
-                <option value="xhigh">xhigh（超高深度）</option>
+                <option value="xhigh">xhigh（默认推荐 · 超高深度）</option>
+                <option value="high">high（深度分析）</option>
                 <option value="max">max（极限预算）</option>
+                <option value="medium">medium</option>
+                <option value="low">low</option>
+                <option value="minimal">minimal</option>
               </select>
             </label>
             <label class="field">
@@ -608,6 +615,10 @@
             </label>
           </div>
           <div class="checks-row" style="margin-top:12px;">
+            <label class="check-pill">
+              <input type="checkbox" id="env-PAL_OPENAI_INTERNAL_STREAMING" checked />
+              启用内部 SSE 流式聚合 (<code>PAL_OPENAI_INTERNAL_STREAMING</code>，推荐：显著避免 <code>xhigh</code> 长思考触发 Cloudflare 524 / 网关静默超时)
+            </label>
             <label class="check-pill">
               <input type="checkbox" id="env-PAL_LOG_PROMPT_PREVIEW" />
               记录脱敏后的提示词摘要 (<code>PAL_LOG_PROMPT_PREVIEW</code>，默认关闭以保护隐私，开启后仍自动屏蔽 API Key / Token)

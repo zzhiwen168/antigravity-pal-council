@@ -21,6 +21,7 @@
     'LOCALE',
     'DEFAULT_THINKING_MODE_THINKDEEP',
     'DEFAULT_REASONING_EFFORT',
+    'REASONING_EFFORT_POLICY',
     'LOG_LEVEL',
   ];
 
@@ -1061,6 +1062,10 @@
     state.clearSecrets.clear();
     renderSecretBadges();
 
+    const streamCb = $('env-PAL_OPENAI_INTERNAL_STREAMING');
+    if (streamCb) {
+      streamCb.checked = String(state.env.PAL_OPENAI_INTERNAL_STREAMING || 'true').toLowerCase() !== 'false';
+    }
     const previewCb = $('env-PAL_LOG_PROMPT_PREVIEW');
     if (previewCb) {
       previewCb.checked = String(state.env.PAL_LOG_PROMPT_PREVIEW || '').toLowerCase() === 'true';
@@ -1144,6 +1149,15 @@
       if (val) {
         patch[key] = val;
         state.clearSecrets.delete(key);
+      }
+    }
+
+    const streamCb = $('env-PAL_OPENAI_INTERNAL_STREAMING');
+    if (streamCb) {
+      const curStream = streamCb.checked ? 'true' : 'false';
+      const prevStream = String(state.env.PAL_OPENAI_INTERNAL_STREAMING || 'true').toLowerCase() !== 'false' ? 'true' : 'false';
+      if (curStream !== prevStream) {
+        patch.PAL_OPENAI_INTERNAL_STREAMING = curStream;
       }
     }
 

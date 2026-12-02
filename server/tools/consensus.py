@@ -620,7 +620,7 @@ of the evidence, even when it strongly points in one direction.""",
                 model_name=model_name,
                 system_prompt=system_prompt,
                 temperature=validated_temperature,
-                thinking_mode=explicit_thinking or "medium",
+                thinking_mode=explicit_thinking or "xhigh",
                 thinking_mode_explicit=bool(explicit_thinking),
                 images=request.images if request.images else None,
             )

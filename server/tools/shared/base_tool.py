@@ -621,7 +621,7 @@ class BaseTool(ABC):
         Returns:
             str: One of "minimal", "low", "medium", "high", "max"
         """
-        return "medium"  # Default to medium thinking for better reasoning
+        return "xhigh"  # Default to xhigh thinking for deep third-party model reasoning
 
     def get_model_category(self) -> "ToolModelCategory":
         """

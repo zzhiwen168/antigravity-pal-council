@@ -299,8 +299,8 @@ class TestGenTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough test generation analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough test generation analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for test generation expert analysis."""

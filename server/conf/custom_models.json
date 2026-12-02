@@ -10,7 +10,7 @@
       "context_window": 400000,
       "max_output_tokens": 128000,
       "supports_extended_thinking": true,
-      "default_reasoning_effort": "high",
+      "default_reasoning_effort": "xhigh",
       "supports_json_mode": true,
       "supports_function_calling": true,
       "supports_images": true,

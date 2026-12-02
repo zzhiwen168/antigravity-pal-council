@@ -29,6 +29,8 @@ export const ENV_KEYS = [
   'LOCALE',
   'DEFAULT_THINKING_MODE_THINKDEEP',
   'DEFAULT_REASONING_EFFORT',
+  'REASONING_EFFORT_POLICY',
+  'PAL_OPENAI_INTERNAL_STREAMING',
   'DISABLED_TOOLS',
   'LOG_LEVEL',
   'PAL_LOG_PROMPT_PREVIEW',
@@ -157,7 +159,10 @@ export function readEnvConfig(serverDir) {
     env[k] = parsed[k] ?? '';
   }
   if (!env.DEFAULT_MODEL) env.DEFAULT_MODEL = 'auto';
-  if (!env.DEFAULT_THINKING_MODE_THINKDEEP) env.DEFAULT_THINKING_MODE_THINKDEEP = 'high';
+  if (!env.DEFAULT_THINKING_MODE_THINKDEEP) env.DEFAULT_THINKING_MODE_THINKDEEP = 'xhigh';
+  if (!env.DEFAULT_REASONING_EFFORT) env.DEFAULT_REASONING_EFFORT = 'xhigh';
+  if (!env.REASONING_EFFORT_POLICY) env.REASONING_EFFORT_POLICY = 'floor';
+  if (!env.PAL_OPENAI_INTERNAL_STREAMING) env.PAL_OPENAI_INTERNAL_STREAMING = 'true';
   if (!env.LOG_LEVEL) env.LOG_LEVEL = 'INFO';
   if (!env.PAL_LOG_PROMPT_PREVIEW) env.PAL_LOG_PROMPT_PREVIEW = 'false';
   return { envPath, env, revision: computeRevision(raw), rawParsed: parsed };

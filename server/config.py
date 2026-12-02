@@ -66,7 +66,7 @@ TEMPERATURE_CREATIVE = 1.0  # For architecture, deep thinking
 # Thinking Mode Defaults
 # DEFAULT_THINKING_MODE_THINKDEEP: Default thinking depth for extended reasoning tool
 # Higher modes use more computational budget but provide deeper analysis
-DEFAULT_THINKING_MODE_THINKDEEP = get_env("DEFAULT_THINKING_MODE_THINKDEEP", "high") or "high"
+DEFAULT_THINKING_MODE_THINKDEEP = get_env("DEFAULT_THINKING_MODE_THINKDEEP", "xhigh") or "xhigh"
 
 # Consensus Tool Defaults
 # Consensus timeout and rate limiting settings

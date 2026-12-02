@@ -362,8 +362,8 @@ class AnalyzeTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for analysis expert validation."""

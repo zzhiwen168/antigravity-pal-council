@@ -22,7 +22,11 @@ logger = logging.getLogger(__name__)
 COMMON_FIELD_DESCRIPTIONS = {
     "model": "Model to run. Supply a name if requested by the user or stay in auto mode. When in auto mode, use `listmodels` tool for model discovery.",
     "temperature": "0 = deterministic · 1 = creative.",
-    "thinking_mode": "Reasoning depth: minimal, low, medium, high, xhigh, or max.",
+    "thinking_mode": (
+        "Reasoning depth: minimal, low, medium, high, xhigh, or max. "
+        "Omit this parameter to use the user's configured default (default: xhigh). "
+        "Do not pass low/medium unless the user explicitly asks for faster or lighter reasoning."
+    ),
     "continuation_id": (
         "Unique thread continuation ID for multi-turn conversations. Works across different tools. "
         "ALWAYS reuse the last continuation_id you were given—this preserves full conversation context, "

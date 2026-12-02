@@ -33,6 +33,15 @@ class OpenAICompatibleProvider(ModelProvider):
     FRIENDLY_NAME = "OpenAI Compatible"
 
     _VALID_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    _EFFORT_RANK = {
+        "none": 0,
+        "minimal": 1,
+        "low": 2,
+        "medium": 3,
+        "high": 4,
+        "xhigh": 5,
+        "max": 6,
+    }
     _INLINE_EFFORT_RE = re.compile(r"\((none|minimal|low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
     _LEGACY_O_SERIES_RE = re.compile(r"(?:^|/)o[134](?:$|[-.])", re.IGNORECASE)
 
@@ -40,7 +49,7 @@ class OpenAICompatibleProvider(ModelProvider):
     def _normalize_effort_for_model(cls, effort: str, resolved_model: str) -> str:
         tier = str(effort or "").strip().lower()
         if tier not in cls._VALID_EFFORTS:
-            return "medium"
+            return "xhigh"
         low_model = str(resolved_model or "").lower()
         # GPT-6 (Sol / Astra) rejects `none` and uses `low` as floor
         if "gpt-6" in low_model:
@@ -54,7 +63,7 @@ class OpenAICompatibleProvider(ModelProvider):
             if tier in {"xhigh", "max"}:
                 return "high"
             return tier
-        # General GPT-5 / Codex / CPA / OpenRouter reasoning models: never emit `none` unless explicit
+        # General GPT-5 / Codex / CPA / OpenRouter reasoning models
         return tier
 
     @classmethod
@@ -68,14 +77,14 @@ class OpenAICompatibleProvider(ModelProvider):
     ) -> tuple[Optional[str], Optional[str]]:
         """Resolve (payload_effort, telemetry_effort).
 
-        Precedence:
-          1. Inline CPA suffix in model name e.g. `gpt-5.4(high)` -> don't duplicate body field
-          2. Model default `off` -> disable sending `reasoning_effort`
-          3. Explicit per-call `thinking_mode`
-          4. Model-level `capabilities.default_reasoning_effort`
-          5. Global env `DEFAULT_REASONING_EFFORT`
-          6. Tool default `thinking_mode` (when model supports extended thinking)
-          7. Responses API fallback `"medium"`
+        Policy (`REASONING_EFFORT_POLICY`, default `floor`):
+          - Inline CPA suffix in model name e.g. `gpt-5.4(high)` always wins (no duplicate body field).
+          - Model default `off` disables sending `reasoning_effort`.
+          - Baseline `configured_default`: model `default_reasoning_effort` > env `DEFAULT_REASONING_EFFORT` > `"xhigh"`.
+          - `floor` (default): never drop below `configured_default` (prevents calling Agents from downgrading
+            to `low`/`medium` behind the user's back, while still allowing upward overrides such as `max`).
+          - `lock`: always use `configured_default` regardless of per-call `thinking_mode`.
+          - `override`: allow explicit per-call `thinking_mode` to raise OR lower below `configured_default`.
         """
         inline_match = cls._INLINE_EFFORT_RE.search(str(resolved_model or ""))
         if inline_match:
@@ -93,24 +102,52 @@ class OpenAICompatibleProvider(ModelProvider):
         explicit_tier = str(thinking_mode or "").strip().lower() if thinking_mode_explicit else ""
         tool_tier = str(thinking_mode or "").strip().lower() if thinking_mode else ""
         env_default = str(get_env("DEFAULT_REASONING_EFFORT", "") or "").strip().lower()
+        policy = str(get_env("REASONING_EFFORT_POLICY", "floor") or "floor").strip().lower()
+        if policy not in {"floor", "lock", "override"}:
+            policy = "floor"
 
         if not supports_thinking and not model_default and not for_responses_api:
             return None, None
 
-        chosen = ""
-        if explicit_tier in cls._VALID_EFFORTS:
-            chosen = explicit_tier
-        elif model_default in cls._VALID_EFFORTS:
-            chosen = model_default
+        if model_default in cls._VALID_EFFORTS:
+            configured_default = model_default
         elif env_default in cls._VALID_EFFORTS:
-            chosen = env_default
-        elif tool_tier in cls._VALID_EFFORTS:
-            chosen = tool_tier
-        elif for_responses_api:
-            chosen = "medium"
+            configured_default = env_default
+        else:
+            configured_default = "xhigh"
 
-        if not chosen:
-            return None, None
+        if policy == "lock":
+            chosen = configured_default
+        elif policy == "override":
+            if explicit_tier in cls._VALID_EFFORTS:
+                chosen = explicit_tier
+            elif model_default in cls._VALID_EFFORTS:
+                chosen = model_default
+            elif env_default in cls._VALID_EFFORTS:
+                chosen = env_default
+            elif tool_tier in cls._VALID_EFFORTS:
+                chosen = tool_tier
+            else:
+                chosen = configured_default
+        else:
+            # Default policy = "floor": use configured_default as minimum floor
+            candidate = (
+                explicit_tier
+                if explicit_tier in cls._VALID_EFFORTS
+                else (tool_tier if tool_tier in cls._VALID_EFFORTS else configured_default)
+            )
+            if cls._EFFORT_RANK.get(candidate, 0) < cls._EFFORT_RANK.get(configured_default, 0):
+                if explicit_tier in cls._VALID_EFFORTS:
+                    logging.info(
+                        "Raised per-call thinking_mode='%s' to configured floor '%s' for %s "
+                        "(set REASONING_EFFORT_POLICY=override to allow downgrades)",
+                        explicit_tier,
+                        configured_default,
+                        resolved_model,
+                    )
+                chosen = configured_default
+            else:
+                chosen = candidate
 
         normalized = cls._normalize_effort_for_model(chosen, resolved_model)
         return normalized, normalized
@@ -125,12 +162,69 @@ class OpenAICompatibleProvider(ModelProvider):
         return any(tok in msg for tok in ("reasoning_effort", "reasoning.effort", "reasoning", "effort", "unrecognized", "extra_forbidden"))
 
     @staticmethod
+    def _is_stream_options_400(exc: Exception) -> bool:
+        status = getattr(exc, "status_code", None)
+        msg = str(exc or "").lower()
+        is_400 = status == 400 or "400" in msg or "badrequest" in type(exc).__name__.lower()
+        return is_400 and any(tok in msg for tok in ("stream_options", "include_usage", "extra_forbidden", "unrecognized"))
+
+    @staticmethod
+    def _is_stream_400(exc: Exception) -> bool:
+        status = getattr(exc, "status_code", None)
+        msg = str(exc or "").lower()
+        is_400 = status == 400 or "400" in msg or "badrequest" in type(exc).__name__.lower()
+        return is_400 and "stream" in msg
+
+    @staticmethod
     def _fallback_effort_on_400(current_effort: str) -> Optional[str]:
         if current_effort in {"max", "xhigh"}:
             return "high"
         if current_effort in {"none", "minimal"}:
             return "low"
         return None
+
+    def _consume_chat_stream(self, stream_obj, resolved_model: str) -> tuple[str, Optional[str], str, Optional[str], int, dict[str, int]]:
+        """Assemble an OpenAI SSE chat completion stream into final text, metadata, and usage."""
+        content_parts: list[str] = []
+        finish_reason: Optional[str] = None
+        resp_model: str = resolved_model
+        resp_id: Optional[str] = None
+        resp_created: int = 0
+        usage: dict[str, int] = {}
+        saw_any_chunk = False
+
+        for chunk in stream_obj:
+            saw_any_chunk = True
+            c_model = getattr(chunk, "model", None)
+            if c_model:
+                resp_model = c_model
+            c_id = getattr(chunk, "id", None)
+            if c_id:
+                resp_id = c_id
+            c_created = getattr(chunk, "created", None)
+            if c_created:
+                resp_created = c_created
+
+            if getattr(chunk, "usage", None):
+                extracted = self._extract_usage(chunk)
+                if extracted:
+                    usage = extracted
+
+            choices = getattr(chunk, "choices", None)
+            if choices:
+                first = choices[0]
+                delta = getattr(first, "delta", None)
+                piece = getattr(delta, "content", None) if delta is not None else None
+                if isinstance(piece, str) and piece:
+                    content_parts.append(piece)
+                fr = getattr(first, "finish_reason", None)
+                if fr:
+                    finish_reason = fr
+
+        if not saw_any_chunk:
+            raise ValueError(f"Provider returned empty stream for model '{resolved_model}'")
+
+        return "".join(content_parts), finish_reason, resp_model, resp_id, resp_created, usage
 
     def __init__(self, api_key: str, base_url: str = None, **kwargs):
         """Initialize the provider with API key and optional base URL.
@@ -768,42 +862,106 @@ class OpenAICompatibleProvider(ModelProvider):
         if payload_effort:
             completion_params["reasoning_effort"] = payload_effort
 
+        # Internal SSE stream aggregation prevents Cloudflare / proxy 524 idle timeouts on high/xhigh reasoning
+        env_stream = str(get_env("PAL_OPENAI_INTERNAL_STREAMING", "true") or "true").strip().lower()
+        model_supports_stream = bool(getattr(capabilities, "supports_streaming", True)) if capabilities else True
+        use_internal_stream = env_stream not in {"0", "false", "no", "off"} and model_supports_stream
+        include_stream_usage = True
+
         # Retry logic with progressive delays
         max_retries = 4  # Total of 4 attempts
         retry_delays = [1, 3, 5, 8]  # Progressive delays: 1s, 3s, 5s, 8s
         attempt_counter = {"value": 0}
 
         def _attempt() -> ModelResponse:
-            nonlocal payload_effort, telemetry_effort
+            nonlocal payload_effort, telemetry_effort, use_internal_stream, include_stream_usage
             attempt_counter["value"] += 1
-            try:
-                response = self.client.chat.completions.create(**completion_params)
-            except Exception as exc:
-                if payload_effort and self._is_reasoning_effort_400(exc):
-                    downgraded = self._fallback_effort_on_400(payload_effort)
-                    if downgraded and downgraded != payload_effort:
-                        logging.warning(
-                            "Endpoint rejected reasoning_effort='%s' for %s; retrying with '%s'",
-                            payload_effort,
-                            resolved_model,
-                            downgraded,
-                        )
-                        payload_effort = downgraded
-                        telemetry_effort = downgraded
-                        completion_params["reasoning_effort"] = downgraded
-                        response = self.client.chat.completions.create(**completion_params)
-                    else:
-                        logging.warning(
-                            "Endpoint rejected reasoning_effort='%s' for %s; retrying without reasoning_effort",
-                            payload_effort,
-                            resolved_model,
-                        )
-                        payload_effort = None
-                        telemetry_effort = None
-                        completion_params.pop("reasoning_effort", None)
-                        response = self.client.chat.completions.create(**completion_params)
+
+            def _build_params() -> dict:
+                p = dict(completion_params)
+                if payload_effort:
+                    p["reasoning_effort"] = payload_effort
                 else:
-                    raise
+                    p.pop("reasoning_effort", None)
+                if use_internal_stream:
+                    p["stream"] = True
+                    if include_stream_usage:
+                        p["stream_options"] = {"include_usage": True}
+                    else:
+                        p.pop("stream_options", None)
+                else:
+                    p["stream"] = False
+                    p.pop("stream_options", None)
+                return p
+
+            def _invoke_with_400_adaptation():
+                nonlocal payload_effort, telemetry_effort, use_internal_stream, include_stream_usage
+                for _ in range(4):
+                    req_params = _build_params()
+                    try:
+                        return self.client.chat.completions.create(**req_params)
+                    except Exception as exc:
+                        if use_internal_stream and include_stream_usage and self._is_stream_options_400(exc):
+                            logging.warning(
+                                "Endpoint rejected stream_options for %s; retrying SSE stream without stream_options",
+                                resolved_model,
+                            )
+                            include_stream_usage = False
+                            continue
+                        if use_internal_stream and self._is_stream_400(exc):
+                            logging.warning(
+                                "Endpoint rejected stream=True for %s; falling back to non-streaming",
+                                resolved_model,
+                            )
+                            use_internal_stream = False
+                            include_stream_usage = False
+                            continue
+                        if payload_effort and self._is_reasoning_effort_400(exc):
+                            downgraded = self._fallback_effort_on_400(payload_effort)
+                            if downgraded and downgraded != payload_effort:
+                                logging.warning(
+                                    "Endpoint rejected reasoning_effort='%s' for %s; retrying with '%s'",
+                                    payload_effort,
+                                    resolved_model,
+                                    downgraded,
+                                )
+                                payload_effort = downgraded
+                                telemetry_effort = downgraded
+                                continue
+                            logging.warning(
+                                "Endpoint rejected reasoning_effort='%s' for %s; retrying without reasoning_effort",
+                                payload_effort,
+                                resolved_model,
+                            )
+                            payload_effort = None
+                            telemetry_effort = None
+                            continue
+                        raise
+                return self.client.chat.completions.create(**_build_params())
+
+            response = _invoke_with_400_adaptation()
+
+            # Assemble SSE stream when streaming; tolerate gateways that ignore stream=True and return ChatCompletion
+            if use_internal_stream and hasattr(response, "__iter__") and not hasattr(response, "choices"):
+                content, finish_reason, resp_model, resp_id, resp_created, usage = self._consume_chat_stream(
+                    response, resolved_model
+                )
+                return ModelResponse(
+                    content=content,
+                    usage=usage,
+                    model_name=resolved_model,
+                    friendly_name=self.FRIENDLY_NAME,
+                    provider=self.get_provider_type(),
+                    metadata={
+                        "finish_reason": finish_reason,
+                        "model": resp_model,
+                        "id": resp_id,
+                        "created": resp_created,
+                        "reasoning_effort": telemetry_effort,
+                        "thinking_mode": kwargs.get("thinking_mode"),
+                        "internal_stream": True,
+                    },
+                )
 
             choices = getattr(response, "choices", None)
             if not choices:
@@ -823,9 +981,10 @@ class OpenAICompatibleProvider(ModelProvider):
                     "finish_reason": getattr(first_choice, "finish_reason", None),
                     "model": getattr(response, "model", resolved_model),
                     "id": getattr(response, "id", None),
-                    "created": response.created,
+                    "created": getattr(response, "created", 0),
                     "reasoning_effort": telemetry_effort,
                     "thinking_mode": kwargs.get("thinking_mode"),
+                    "internal_stream": False,
                 },
             )
 

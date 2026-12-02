@@ -405,8 +405,8 @@ class RefactorTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough refactoring analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough refactoring analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for refactoring expert analysis."""

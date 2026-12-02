@@ -444,8 +444,8 @@ class PrecommitTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough pre-commit analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough pre-commit analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for pre-commit expert analysis."""

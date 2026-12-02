@@ -486,8 +486,8 @@ class SecauditTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough security analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough security analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for security audit expert analysis."""

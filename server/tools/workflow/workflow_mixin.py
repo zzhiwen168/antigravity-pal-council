@@ -235,7 +235,7 @@ class BaseWorkflowMixin(ABC):
         Get the thinking mode for expert analysis.
         Override this to customize the thinking mode.
         """
-        return "high"
+        return "xhigh"
 
     def get_request_temperature(self, request) -> float:
         """Get temperature from request. Override for custom temperature handling."""

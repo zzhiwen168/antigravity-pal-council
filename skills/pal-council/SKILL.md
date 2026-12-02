@@ -15,6 +15,12 @@ Use the `pal-mcp` MCP server to consult external models for second opinions, str
 - **`thinkdeep`** / **`debug`** / **`planner`** / **`challenge`**: Use for second-opinion deep analysis, root-cause debugging, implementation planning, or devil's-advocate pressure testing.
 - **`chat`**: Ask a specific external model a direct follow-up question, reusing `continuation_id` to preserve multi-turn context across tools.
 
+## Reasoning Depth (`thinking_mode` / `reasoning_effort`)
+
+- Default reasoning effort across PAL tools is **`xhigh`** (protected by `REASONING_EFFORT_POLICY=floor` by default).
+- **Omit `thinking_mode`** (or pass `"xhigh"`) unless the user explicitly asks for a different tier; do **not** downgrade to `low` or `medium` on your own.
+- OpenAI-compatible Chat Completions uses internal SSE stream aggregation (`PAL_OPENAI_INTERNAL_STREAMING=true`) by default so long `xhigh` / `max` thinking runs avoid proxy/Cloudflare 524 idle timeouts.
+
 ## Dashboard, Telemetry & Configuration
 
 - **PAL Council Panel** (left sidebar **Plugins → PAL Council**): Inspect persistent call history, token & estimated cost analytics, daily/hourly trends, multi-model collaboration groups, and visually manage all provider API keys and model catalogs (`custom`, `openrouter`, `openai`, `gemini`, `xai`, `azure`, `dial`).

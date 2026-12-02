@@ -400,8 +400,8 @@ class CodeReviewTool(WorkflowTool):
         return True
 
     def get_expert_thinking_mode(self) -> str:
-        """Use high thinking mode for thorough code review analysis."""
-        return "high"
+        """Use xhigh thinking mode by default for thorough code review analysis."""
+        return "xhigh"
 
     def get_expert_analysis_instruction(self) -> str:
         """Get specific instruction for code review expert analysis."""
