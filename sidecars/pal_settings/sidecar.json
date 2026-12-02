@@ -1,0 +1,26 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "PAL Council",
+  "description": "PAL Council dashboard: call history, token & cost analytics, time-series trends, multi-provider API settings, and model catalog management.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "PAL Council",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "PAL Council"
+      },
+      {
+        "path": "/full",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+        "title": "PAL Council"
+      }
+    ]
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "_README": {
+    "description": "Custom OpenAI-compatible model catalog (API relays, CLIProxyAPI, Ollama, LM Studio, vLLM). Edit visually via Antigravity -> Plugins -> PAL Council -> Models, or update model_name values to match your endpoint.",
+    "documentation": "https://github.com/BeehiveInnovations/pal-mcp-server/blob/main/docs/custom_models.md"
+  },
+  "models": [
+    {
+      "model_name": "gpt-5.2",
+      "aliases": ["gpt"],
+      "context_window": 400000,
+      "max_output_tokens": 128000,
+      "supports_extended_thinking": true,
+      "default_reasoning_effort": "high",
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": true,
+      "max_image_size_mb": 5.0,
+      "description": "Example GPT reasoning model via OpenAI-compatible endpoint",
+      "intelligence_score": 16
+    },
+    {
+      "model_name": "claude-sonnet-4-5",
+      "aliases": ["sonnet"],
+      "context_window": 200000,
+      "max_output_tokens": 64000,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": true,
+      "max_image_size_mb": 5.0,
+      "description": "Example Claude Sonnet model via OpenAI-compatible endpoint",
+      "intelligence_score": 16
+    },
+    {
+      "model_name": "qwen3:32b",
+      "aliases": ["qwen"],
+      "context_window": 128000,
+      "max_output_tokens": 16384,
+      "supports_extended_thinking": true,
+      "supports_json_mode": true,
+      "supports_function_calling": true,
+      "supports_images": false,
+      "max_image_size_mb": 0.0,
+      "description": "Example local Ollama model (colon tags supported natively)",
+      "intelligence_score": 13
+    }
+  ]
+}

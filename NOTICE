@@ -1,0 +1,26 @@
+Antigravity PAL Multi-Model Council
+Copyright (c) 2026 zzhiwen168
+
+This project packages and extends PAL MCP Server as a self-contained Google Antigravity plugin
+with a visual Sidecar dashboard, persistent call/token/cost analytics, and GPT/Codex/CPA
+reasoning effort support.
+
+================================================================================
+Upstream Attribution (Apache License 2.0)
+================================================================================
+The MCP server core under `server/` is derived from:
+  BeehiveInnovations / pal-mcp-server (v9.8.2)
+  https://github.com/BeehiveInnovations/pal-mcp-server
+  Licensed under the Apache License, Version 2.0 (see `LICENSE` and `server/LICENSE`).
+
+Major additions & modifications in this derivative work:
+- Antigravity plugin packaging (`plugin.json`, `mcp_config.json`, `assets/logo.svg`,
+  `skills/pal-council/SKILL.md`, cross-platform `scripts/launch-mcp.mjs` and setup scripts).
+- Visual Sidecar Web UI (`sidecars/pal_settings/`): multi-provider config & model catalog
+  manager, secret masking, optimistic concurrency checks, SVG time-series trend chart,
+  optional USD/CNY pricing estimator, collaboration thread grouping, pagination, and full export.
+- Cross-process append-only JSONL usage & session telemetry (`server/utils/usage_logger.py`,
+  `sidecars/pal_settings/file-lock.mjs`, `usage-store.mjs`) with privacy-first defaults and
+  secret redaction.
+- Multi-tier GPT / Codex / CLIProxyAPI `reasoning_effort` pipeline (`minimal`, `low`, `medium`,
+  `high`, `xhigh`, `max`) across Chat Completions and Responses API with automatic 400 fallback.

@@ -1,0 +1,18 @@
+{
+  "name": "pal-mcp",
+  "displayName": "PAL Multi-Model Council",
+  "version": "9.8.2",
+  "logo": "assets/logo.svg",
+  "description": "Multi-model deliberation, consensus, code review, and deep thinking via PAL MCP Server with a built-in PAL Council dashboard for call history, token & cost analytics, GPT/Codex reasoning effort tiers, API providers, and model catalogs.",
+  "suggestedPrompts": [
+    "使用 PAL 多模型共识（consensus）评审我当前的技术方案",
+    "列出 PAL 当前已配置的外部模型（listmodels）",
+    "让外部模型对这段代码做一次跨模型代码审查（codereview）"
+  ],
+  "author": {
+    "name": "zzhiwen168 (based on BeehiveInnovations/pal-mcp-server)",
+    "url": "https://github.com/zzhiwen168/antigravity-pal-council"
+  },
+  "homepage": "https://github.com/zzhiwen168/antigravity-pal-council",
+  "repository": "https://github.com/zzhiwen168/antigravity-pal-council"
+}

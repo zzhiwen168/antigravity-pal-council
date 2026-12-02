@@ -1,0 +1,35 @@
+# Secrets & local runtime configs (NEVER commit)
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example
+server/conf/usage_pricing.json
+
+# Runtime logs, locks, and telemetry histories
+server/logs/
+*.jsonl
+*.log
+*.lock
+*.tmp.*
+
+# Python environments & caches
+.venv/
+server/.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node / OS / Editor artifacts
+node_modules/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PAL Multi-Model Council 配置与用量看板</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-dot" aria-hidden="true">
+          <svg viewBox="0 0 128 128" width="28" height="28">
+            <rect x="10" y="10" width="108" height="108" rx="26" fill="#0f172a" stroke="#6366f1" stroke-width="6"/>
+            <circle cx="64" cy="39" r="11" fill="#38bdf8"/>
+            <circle cx="40" cy="83" r="11" fill="#818cf8"/>
+            <circle cx="88" cy="83" r="11" fill="#a78bfa"/>
+            <path d="M58 49 L45 73 M70 49 L83 73 M51 83 L77 83" stroke="#e2e8f0" stroke-width="5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1>PAL Multi-Model Council</h1>
+          <div class="subtitle">调用记录 · Token 与费用趋势 · 多模型接口 · 自定义模型表</div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <span id="status-badges" class="badges"></span>
+        <button type="button" id="btn-refresh" class="btn btn-ghost" title="重新从磁盘读取配置与用量">刷新</button>
+      </div>
+    </header>
+
+    <div id="reload-banner" class="banner banner-warn hidden">
+      <span>配置已保存到磁盘（尚未加载到运行中的 MCP 进程）。请在左侧 <strong>Customizations → PAL Multi-Model Council</strong> 将插件<strong>关闭再重新开启</strong>一次即可生效。</span>
+      <button type="button" id="btn-dismiss-banner" class="btn-icon" aria-label="关闭提示">✕</button>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <nav class="tabs" role="tablist">
+      <button type="button" class="tab active" data-tab="usage" role="tab">1. 调用记录与用量 <span id="tab-usage-count" class="tab-pill">0</span></button>
+      <button type="button" class="tab" data-tab="providers" role="tab">2. 接口与密钥</button>
+      <button type="button" class="tab" data-tab="models" role="tab">3. 模型管理</button>
+      <button type="button" class="tab" data-tab="tools" role="tab">4. 常规、隐私与工具</button>
+    </nav>
+
+    <main class="content">
+      <!-- TAB 1: Usage & Call History -->
+      <section id="tab-usage" class="tab-panel active">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">筛选范围调用</div>
+            <div class="kpi-val" id="kpi-calls">0</div>
+            <div class="kpi-sub" id="kpi-calls-sub">成功 0 · 拦截 0 · 失败 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">筛选范围 Token</div>
+            <div class="kpi-val" id="kpi-tokens">0</div>
+            <div class="kpi-sub" id="kpi-tokens-sub">入 0 · 出 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">筛选预估费用</div>
+            <div class="kpi-val" id="kpi-cost">—</div>
+            <div class="kpi-sub" id="kpi-cost-sub">点击「单价配置」开启费用估算</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">今日用量</div>
+            <div class="kpi-val" id="kpi-today">0</div>
+            <div class="kpi-sub" id="kpi-today-sub">今日 0 次调用</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">平均耗时 / 覆盖</div>
+            <div class="kpi-val" id="kpi-latency">—</div>
+            <div class="kpi-sub" id="kpi-coverage-sub">0 个会话 · 0 个模型</div>
+          </div>
+        </div>
+
+        <div class="usage-toolbar card">
+          <div class="toolbar-row">
+            <div class="range-pills" role="group" aria-label="时间范围">
+              <button type="button" class="chip active" data-usage-range="all" title="保留期内全部记录（上限 5,000 条 / 6 MiB）">保留期内全部</button>
+              <button type="button" class="chip" data-usage-range="today">今天</button>
+              <button type="button" class="chip" data-usage-range="7d">近 7 天</button>
+              <button type="button" class="chip" data-usage-range="30d">近 30 天</button>
+            </div>
+            <div class="toolbar-right">
+              <label class="check-pill compact"><input type="checkbox" id="usage-auto-refresh" checked /> 自动刷新 (5s)</label>
+              <button type="button" id="btn-toggle-pricing" class="btn btn-secondary btn-sm">单价配置</button>
+              <button type="button" id="btn-export-csv" class="btn btn-secondary btn-sm" title="导出当前筛选条件的全部记录（不受分页限制）">导出全部 CSV</button>
+              <button type="button" id="btn-export-json" class="btn btn-secondary btn-sm" title="导出当前筛选条件的全部记录（不受分页限制）">导出全部 JSON</button>
+              <button type="button" id="btn-clear-usage" class="btn btn-danger btn-sm">清空记录</button>
+            </div>
+          </div>
+          <div id="clear-confirm-bar" class="confirm-bar hidden">
+            <span>确认永久清空所有 PAL 调用记录？此操作不可撤销（需要服务端显式确认）。</span>
+            <div class="bar-btns">
+              <button type="button" id="btn-clear-confirm" class="btn btn-danger btn-sm">确认清空</button>
+              <button type="button" id="btn-clear-cancel" class="btn btn-ghost btn-sm">取消</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Inline Pricing Drawer -->
+        <div id="pricing-card" class="card card-accent hidden">
+          <div class="card-head">
+            <div>
+              <h2>模型单价配置（可选 · 仅用于费用估算）</h2>
+              <p class="hint">单位为「每百万 (1M) Token 价格」。独立保存至 <code>conf/usage_pricing.json</code>，不影响 PAL 模型表。</p>
+            </div>
+            <div class="bar-btns">
+              <select id="pricing-currency" aria-label="结算币种">
+                <option value="USD">美元 (USD $)</option>
+                <option value="CNY">人民币 (CNY ¥)</option>
+              </select>
+              <button type="button" id="btn-add-price-row" class="btn btn-secondary btn-sm">+ 添加模型</button>
+              <button type="button" id="btn-close-pricing" class="btn btn-ghost btn-sm">收起</button>
+            </div>
+          </div>
+          <div id="pricing-rows" class="pricing-rows"></div>
+          <div class="row-actions" style="margin-top:10px;">
+            <button type="button" id="btn-save-pricing" class="btn btn-primary btn-sm">保存单价并重算费用</button>
+            <span class="hint">缓存单价留空时默认与输入单价一致；估算按 (输入 - 缓存) × 输入价 + 缓存 × 缓存价 + 输出 × 输出价。</span>
+          </div>
+        </div>
+
+        <div id="usage-empty-state" class="card empty-card hidden">
+          <h2>暂无 PAL 外部模型调用记录</h2>
+          <p class="hint">当你在任意 Antigravity 对话中调用 <code>consensus</code>、<code>codereview</code>、<code>chat</code>、<code>thinkdeep</code>、<code>clink</code> 等 PAL 工具后，这里会自动记录每次调用的时间、所属会话、模型、Token 消耗与耗时。</p>
+          <div class="row-actions">
+            <button type="button" id="btn-goto-providers" class="btn btn-primary">去配置接口与密钥 →</button>
+            <button type="button" id="btn-goto-models" class="btn btn-secondary">管理模型列表</button>
+          </div>
+        </div>
+
+        <div id="usage-analytics-wrap">
+          <!-- Time-Series Trend Chart -->
+          <div id="usage-trend-card" class="card">
+            <div class="card-head">
+              <div>
+                <h2>用量时间趋势 <span id="trend-granularity" class="hint"></span></h2>
+                <p class="hint">随上方时间范围与下方筛选条件实时联动</p>
+              </div>
+              <div class="range-pills" role="group" aria-label="趋势指标">
+                <button type="button" class="chip active" data-trend-metric="tokens">Token</button>
+                <button type="button" class="chip" data-trend-metric="calls">调用次数</button>
+                <button type="button" class="chip" data-trend-metric="cost">预估费用</button>
+              </div>
+            </div>
+            <div id="usage-trend-chart" class="trend-chart"></div>
+          </div>
+
+          <div class="split-2">
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>按模型与通道统计</h2>
+                  <p class="hint">按「通道 + 模型」区分统计；点击任意行筛选联动 KPI 与明细</p>
+                </div>
+                <button type="button" id="btn-clear-model-filter" class="btn btn-ghost btn-sm hidden">取消模型筛选</button>
+              </div>
+              <div id="usage-by-model" class="bars-list"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <div>
+                  <h2>按会话 / 线程统计</h2>
+                  <p class="hint">优先按可信会话与 PAL 线程稳定归组；点击可聚焦单一会话</p>
+                </div>
+                <button type="button" id="btn-clear-session-filter" class="btn btn-ghost btn-sm hidden">取消会话筛选</button>
+              </div>
+              <div id="usage-by-session" class="session-list"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>调用明细流水 (<span id="usage-filtered-count">0</span>)</h2>
+                <p id="usage-log-path" class="hint"></p>
+              </div>
+              <div class="filter-bar">
+                <div class="range-pills" role="group" aria-label="视图模式">
+                  <button type="button" class="chip active" data-usage-view="flat">逐条明细</button>
+                  <button type="button" class="chip" data-usage-view="grouped">协同组聚合</button>
+                </div>
+                <select id="filter-usage-model" aria-label="按模型筛选"><option value="">全部模型</option></select>
+                <select id="filter-usage-tool" aria-label="按工具筛选"><option value="">全部工具</option></select>
+                <select id="filter-usage-status" aria-label="按状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="ok">成功</option>
+                  <option value="blocked">安全拦截</option>
+                  <option value="error">失败</option>
+                </select>
+                <input type="search" id="filter-usage-search" placeholder="搜会话 / 模型 / 摘要..." />
+              </div>
+            </div>
+
+            <div id="usage-flat-wrap">
+              <div class="table-wrap">
+                <table class="usage-table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>所属会话 / 线程</th>
+                      <th>工具</th>
+                      <th>模型 / 通道</th>
+                      <th class="num">Token (总 / 明细)</th>
+                      <th class="num">费用</th>
+                      <th class="num">耗时</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usage-records-tbody"></tbody>
+                </table>
+              </div>
+              <div id="usage-pagination-bar" class="pagination-bar hidden">
+                <span id="usage-pagination-info" class="hint"></span>
+                <button type="button" id="btn-load-more" class="btn btn-secondary btn-sm">加载更多记录</button>
+              </div>
+            </div>
+
+            <div id="usage-groups-wrap" class="groups-list hidden"></div>
+
+            <p class="hint usage-footnote">
+              口径说明：OpenAI 兼容接口的缓存/思考 Token 通常已包含在输入/输出内；Gemini 的思考 Token 可能独立计入上游总量；<code>clink</code> 外部 CLI 若未返回用量则标记为「未知」而非 0 计费。日志滚动保留上限为 5,000 条 / 6 MiB。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Providers -->
+      <section id="tab-providers" class="tab-panel">
+        <div class="card card-accent">
+          <div class="card-head">
+            <div>
+              <h2>自定义 OpenAI 兼容接口（中转站 / Ollama / LM Studio / vLLM）</h2>
+              <p class="hint">出于安全保护，已保存的 API 密钥不会明文回显；留空保存即保持原密钥不变，点「清除」可显式清空。</p>
+            </div>
+            <div class="quick-presets">
+              <button type="button" class="chip" data-preset="ollama">Ollama 本地</button>
+              <button type="button" class="chip" data-preset="lmstudio">LM Studio</button>
+              <button type="button" class="chip" data-preset="relay">中转站模板</button>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span>接口地址 (<code>CUSTOM_API_URL</code>)</span>
+              <input type="url" id="env-CUSTOM_API_URL" placeholder="https://api.example.com/v1 或 http://localhost:11434/v1" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>API 密钥 (<code>CUSTOM_API_KEY</code>) <span id="secret-badge-CUSTOM_API_KEY" class="secret-tag"></span></span>
+              <div class="secret-wrap">
+                <input type="password" id="env-CUSTOM_API_KEY" placeholder="输入新密钥（留空保持不变）" autocomplete="new-password" />
+                <button type="button" class="btn-eye" data-toggle-secret="env-CUSTOM_API_KEY">显示</button>
+                <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="CUSTOM_API_KEY" title="标记在保存时清空此密钥">清除</button>
+              </div>
+            </label>
+          </div>
+
+          <div class="grid-3">
+            <label class="field">
+              <span>允许的模型白名单 (<code>CUSTOM_ALLOWED_MODELS</code>，留空不限)</span>
+              <input type="text" id="env-CUSTOM_ALLOWED_MODELS" placeholder="如 gpt-5.2,claude-sonnet-4-5" />
+            </label>
+            <label class="field">
+              <span>连接超时秒数 (<code>CUSTOM_CONNECT_TIMEOUT</code>)</span>
+              <input type="number" id="env-CUSTOM_CONNECT_TIMEOUT" placeholder="默认 45" min="1" step="1" />
+            </label>
+            <label class="field">
+              <span>读取超时秒数 (<code>CUSTOM_READ_TIMEOUT</code>)</span>
+              <input type="number" id="env-CUSTOM_READ_TIMEOUT" placeholder="默认 900" min="10" step="1" />
+            </label>
+          </div>
+
+          <div class="row-actions">
+            <button type="button" id="btn-test-custom" class="btn btn-secondary">测试连接并拉取模型</button>
+            <span id="custom-test-result" class="inline-result"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>其他提供商 API（按需填写，留空即保持现状）</h2>
+              <p class="hint">支持同时配置多个提供商；同一模型名优先走原生 API，其次自定义接口，最后 OpenRouter。</p>
+            </div>
+          </div>
+
+          <div class="provider-list">
+            <details class="provider-item" open>
+              <summary>
+                <span><strong>OpenRouter</strong>（一个 Key 调 Claude / GPT / Gemini / DeepSeek / Kimi 等）</span>
+                <span id="badge-openrouter" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body">
+                <label class="field">
+                  <span><code>OPENROUTER_API_KEY</code> <span id="secret-badge-OPENROUTER_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-OPENROUTER_API_KEY" placeholder="sk-or-v1-...（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-OPENROUTER_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="OPENROUTER_API_KEY">清除</button>
+                  </div>
+                </label>
+                <div class="row-actions">
+                  <button type="button" class="btn btn-secondary btn-test-provider" data-provider="openrouter">测试 OpenRouter 连接</button>
+                  <span id="test-result-openrouter" class="inline-result"></span>
+                </div>
+              </div>
+            </details>
+
+            <details class="provider-item">
+              <summary>
+                <span><strong>OpenAI 原生</strong>（GPT-5 / o3 / o4-mini）</span>
+                <span id="badge-openai" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body grid-2">
+                <label class="field">
+                  <span><code>OPENAI_API_KEY</code> <span id="secret-badge-OPENAI_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-OPENAI_API_KEY" placeholder="sk-...（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-OPENAI_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="OPENAI_API_KEY">清除</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>允许的模型白名单 (<code>OPENAI_ALLOWED_MODELS</code>，留空不限)</span>
+                  <input type="text" id="env-OPENAI_ALLOWED_MODELS" placeholder="如 gpt-5.2,o3,o4-mini" />
+                </label>
+              </div>
+            </details>
+
+            <details class="provider-item">
+              <summary>
+                <span><strong>Google Gemini 原生</strong>（Gemini 2.5 Pro / Flash）</span>
+                <span id="badge-gemini" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body grid-2">
+                <label class="field">
+                  <span><code>GEMINI_API_KEY</code> <span id="secret-badge-GEMINI_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-GEMINI_API_KEY" placeholder="AIza...（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-GEMINI_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="GEMINI_API_KEY">清除</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>自定义 Base URL (<code>GEMINI_BASE_URL</code>，可选)</span>
+                  <input type="url" id="env-GEMINI_BASE_URL" placeholder="留空使用 Google 官方地址" />
+                </label>
+                <label class="field span-2">
+                  <span>允许的模型白名单 (<code>GOOGLE_ALLOWED_MODELS</code>，留空不限)</span>
+                  <input type="text" id="env-GOOGLE_ALLOWED_MODELS" placeholder="如 pro,flash" />
+                </label>
+              </div>
+            </details>
+
+            <details class="provider-item">
+              <summary>
+                <span><strong>xAI (Grok)</strong></span>
+                <span id="badge-xai" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body grid-2">
+                <label class="field">
+                  <span><code>XAI_API_KEY</code> <span id="secret-badge-XAI_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-XAI_API_KEY" placeholder="xai-...（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-XAI_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="XAI_API_KEY">清除</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>允许的模型白名单 (<code>XAI_ALLOWED_MODELS</code>，留空不限)</span>
+                  <input type="text" id="env-XAI_ALLOWED_MODELS" placeholder="如 grok-3,grok-3-fast" />
+                </label>
+              </div>
+            </details>
+
+            <details class="provider-item">
+              <summary>
+                <span><strong>Azure OpenAI</strong></span>
+                <span id="badge-azure" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body grid-2">
+                <label class="field">
+                  <span><code>AZURE_OPENAI_API_KEY</code> <span id="secret-badge-AZURE_OPENAI_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-AZURE_OPENAI_API_KEY" placeholder="Azure Key（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-AZURE_OPENAI_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="AZURE_OPENAI_API_KEY">清除</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span><code>AZURE_OPENAI_ENDPOINT</code></span>
+                  <input type="url" id="env-AZURE_OPENAI_ENDPOINT" placeholder="https://your-resource.openai.azure.com/" />
+                </label>
+                <label class="field">
+                  <span><code>AZURE_OPENAI_API_VERSION</code></span>
+                  <input type="text" id="env-AZURE_OPENAI_API_VERSION" placeholder="2024-02-15-preview" />
+                </label>
+                <label class="field">
+                  <span><code>AZURE_OPENAI_ALLOWED_MODELS</code></span>
+                  <input type="text" id="env-AZURE_OPENAI_ALLOWED_MODELS" placeholder="留空不限" />
+                </label>
+              </div>
+            </details>
+
+            <details class="provider-item">
+              <summary>
+                <span><strong>DIAL 统一网关</strong></span>
+                <span id="badge-dial" class="mini-badge">未配置</span>
+              </summary>
+              <div class="provider-body grid-2">
+                <label class="field">
+                  <span><code>DIAL_API_KEY</code> <span id="secret-badge-DIAL_API_KEY" class="secret-tag"></span></span>
+                  <div class="secret-wrap">
+                    <input type="password" id="env-DIAL_API_KEY" placeholder="DIAL Key（留空保持不变）" autocomplete="new-password" />
+                    <button type="button" class="btn-eye" data-toggle-secret="env-DIAL_API_KEY">显示</button>
+                    <button type="button" class="btn-eye btn-clear-secret" data-clear-secret="DIAL_API_KEY">清除</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span><code>DIAL_API_HOST</code></span>
+                  <input type="url" id="env-DIAL_API_HOST" placeholder="https://core.dialx.ai" />
+                </label>
+                <label class="field">
+                  <span><code>DIAL_API_VERSION</code></span>
+                  <input type="text" id="env-DIAL_API_VERSION" placeholder="2025-01-01-preview" />
+                </label>
+              </div>
+            </details>
+          </div>
+        </div>
+
+        <div class="sticky-bar">
+          <span id="env-file-path" class="file-path"></span>
+          <div class="bar-btns">
+            <button type="button" id="btn-save-env" class="btn btn-primary">保存接口与密钥 (.env)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: Models -->
+      <section id="tab-models" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>选择模型注册表</h2>
+              <p class="hint">支持全部 7 个模型目录（含自定义中转站、OpenRouter、OpenAI、Gemini、xAI、Azure、DIAL），保存时带乐观版本校验防多窗口覆盖。</p>
+            </div>
+            <div class="catalog-controls">
+              <select id="select-catalog" aria-label="选择模型目录"></select>
+              <button type="button" id="btn-new-model" class="btn btn-primary">+ 新增模型</button>
+            </div>
+          </div>
+
+          <div class="fetch-box">
+            <div class="fetch-bar">
+              <select id="select-fetch-provider" aria-label="拉取来源">
+                <option value="custom">从自定义接口拉取 (/models)</option>
+                <option value="openrouter">从 OpenRouter 拉取</option>
+                <option value="openai">从 OpenAI 拉取</option>
+                <option value="xai">从 xAI 拉取</option>
+              </select>
+              <button type="button" id="btn-fetch-remote" class="btn btn-secondary">拉取可用模型列表</button>
+              <input type="search" id="remote-filter" class="hidden" placeholder="筛选远程模型 ID..." />
+              <span id="fetch-status" class="inline-result"></span>
+            </div>
+            <div id="remote-models-list" class="remote-list hidden"></div>
+          </div>
+        </div>
+
+        <!-- Add/Edit Model Form -->
+        <div id="model-editor-card" class="card card-accent hidden">
+          <div class="card-head">
+            <h2 id="editor-title">新增模型</h2>
+            <button type="button" id="btn-close-editor" class="btn btn-ghost">取消</button>
+          </div>
+          <form id="model-form" class="model-form">
+            <input type="hidden" id="m-edit-index" value="-1" />
+            <div class="grid-2">
+              <label class="field">
+                <span>模型 ID (<code>model_name</code>，支持含冒号的标签如 <code>qwen3:32b</code>) *</span>
+                <input type="text" id="m-model_name" required placeholder="如 gpt-5.2 / claude-sonnet-4-5 / qwen3:32b" />
+              </label>
+              <label class="field">
+                <span>快捷别名 (<code>aliases</code>，英文逗号分隔)</span>
+                <input type="text" id="m-aliases" placeholder="如 gpt, sonnet" />
+              </label>
+            </div>
+            <div class="grid-3">
+              <label class="field">
+                <span>上下文窗口 (<code>context_window</code>)</span>
+                <input type="number" id="m-context_window" value="128000" min="1024" step="1" />
+              </label>
+              <label class="field">
+                <span>最大输出 (<code>max_output_tokens</code>)</span>
+                <input type="number" id="m-max_output_tokens" value="16384" min="1" step="1" />
+              </label>
+              <label class="field">
+                <span>智能评分 (1–20，供 auto 排序)</span>
+                <input type="number" id="m-intelligence_score" value="14" min="1" max="20" step="1" />
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="field">
+                <span>默认思考强度 (<code>default_reasoning_effort</code>，GPT / Codex / CPA)</span>
+                <select id="m-default_reasoning_effort">
+                  <option value="">跟随工具 / 全局默认（推荐）</option>
+                  <option value="low">low（快速轻量 · 低 Token）</option>
+                  <option value="medium">medium（均衡日常）</option>
+                  <option value="high">high（深度代码审查 / 排错）</option>
+                  <option value="xhigh">xhigh（超高深度 · 复杂架构）</option>
+                  <option value="max">max（极限推理预算）</option>
+                  <option value="minimal">minimal（极简推理，部分模型支持）</option>
+                  <option value="off">off（禁用，不发送 reasoning_effort）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>模型说明 (<code>description</code>)</span>
+                <input type="text" id="m-description" placeholder="简短描述该模型的擅长场景" />
+              </label>
+            </div>
+            <div class="checks-row">
+              <label class="check-pill"><input type="checkbox" id="m-supports_images" /> 支持图片 (Vision)</label>
+              <label class="check-pill"><input type="checkbox" id="m-supports_json_mode" /> 支持 JSON 模式</label>
+              <label class="check-pill"><input type="checkbox" id="m-supports_function_calling" /> 支持工具调用</label>
+              <label class="check-pill"><input type="checkbox" id="m-supports_extended_thinking" /> 支持扩展思考</label>
+              <label class="check-pill"><input type="checkbox" id="m-use_openai_response_api" /> 走 Responses API (<code>/v1/responses</code>)</label>
+              <label class="check-pill"><input type="checkbox" id="m-disable_temperature" /> 禁用 temperature（如 o3/o4 推理模型）</label>
+            </div>
+            <div class="row-actions">
+              <button type="submit" class="btn btn-primary">确认并保存到模型文件</button>
+              <button type="button" id="btn-cancel-editor" class="btn btn-ghost">取消</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>当前目录模型列表 (<span id="models-count">0</span>)</h2>
+              <p id="catalog-file-path" class="hint"></p>
+            </div>
+            <input type="search" id="local-model-filter" placeholder="搜索当前模型..." />
+          </div>
+          <div id="models-list" class="models-grid"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: General, Privacy & Tools -->
+      <section id="tab-tools" class="tab-panel">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>常规运行参数与隐私开关</h2>
+              <p class="hint">配置默认模型、回复语言、深度思考预算、日志级别与隐私策略。</p>
+            </div>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span>默认模型 (<code>DEFAULT_MODEL</code>)</span>
+              <input type="text" id="env-DEFAULT_MODEL" list="model-suggestions" placeholder="auto" />
+              <datalist id="model-suggestions"></datalist>
+            </label>
+            <label class="field">
+              <span>回复语言 (<code>LOCALE</code>)</span>
+              <select id="env-LOCALE">
+                <option value="zh-CN">简体中文 (zh-CN)</option>
+                <option value="zh-TW">繁體中文 (zh-TW)</option>
+                <option value="en-US">English (en-US)</option>
+                <option value="ja-JP">日本語 (ja-JP)</option>
+                <option value="">不固定（跟随提问）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>GPT / 自定义接口全局思考强度 (<code>DEFAULT_REASONING_EFFORT</code>)</span>
+              <select id="env-DEFAULT_REASONING_EFFORT">
+                <option value="">跟随各工具默认（codereview=high，chat/consensus=medium）</option>
+                <option value="low">low（快速轻量）</option>
+                <option value="medium">medium（均衡日常）</option>
+                <option value="high">high（深度分析）</option>
+                <option value="xhigh">xhigh（超高深度）</option>
+                <option value="max">max（极限预算）</option>
+                <option value="minimal">minimal（极简推理）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>ThinkDeep 思考强度 (<code>DEFAULT_THINKING_MODE_THINKDEEP</code>)</span>
+              <select id="env-DEFAULT_THINKING_MODE_THINKDEEP">
+                <option value="minimal">minimal</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high（推荐）</option>
+                <option value="xhigh">xhigh（超高深度）</option>
+                <option value="max">max（极限预算）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>日志级别 (<code>LOG_LEVEL</code>)</span>
+              <select id="env-LOG_LEVEL">
+                <option value="INFO">INFO（推荐）</option>
+                <option value="DEBUG">DEBUG（排错详细日志）</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+            </label>
+          </div>
+          <div class="checks-row" style="margin-top:12px;">
+            <label class="check-pill">
+              <input type="checkbox" id="env-PAL_LOG_PROMPT_PREVIEW" />
+              记录脱敏后的提示词摘要 (<code>PAL_LOG_PROMPT_PREVIEW</code>，默认关闭以保护隐私，开启后仍自动屏蔽 API Key / Token)
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>MCP 工具启停开关（节省上下文 Token）</h2>
+              <p class="hint">勾选的工具会对 Antigravity 暴露；关闭不常用的工具可减少每轮注入的工具 Schema Token。<code>listmodels</code> 与 <code>version</code> 始终启用。</p>
+            </div>
+          </div>
+          <div id="tools-grid" class="tools-grid"></div>
+        </div>
+
+        <div class="sticky-bar">
+          <span class="hint">修改完成后点击保存，并在插件页开关重载一次。</span>
+          <div class="bar-btns">
+            <button type="button" id="btn-save-general" class="btn btn-primary">保存常规、隐私与工具配置</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
