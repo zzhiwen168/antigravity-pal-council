@@ -1,0 +1,536 @@
+"""Regression tests for PAL MCP Server telemetry, reasoning_effort, SSE streaming,
+non-blocking concurrency, and optional fallback model switching.
+
+Run with:
+    python tests/test_server_telemetry_and_reasoning.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SERVER_DIR = REPO_ROOT / "server"
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from providers.openai_compatible import OpenAICompatibleProvider  # noqa: E402
+from providers.registry import ModelProviderRegistry  # noqa: E402
+from providers.shared import ModelCapabilities, ModelResponse, ProviderType  # noqa: E402
+from tools.consensus import ConsensusTool  # noqa: E402
+from utils import env as env_utils  # noqa: E402
+from utils import usage_logger  # noqa: E402
+from utils.execution_helpers import (  # noqa: E402
+    generate_content_async,
+    get_consensus_concurrency,
+    is_transient_service_error,
+    run_in_thread_with_context,
+)
+
+
+class _DummyOpenAIProvider(OpenAICompatibleProvider):
+    FRIENDLY_NAME = "Dummy OpenAI"
+
+    def __init__(self, capabilities_map: dict[str, ModelCapabilities], fake_client=None):
+        self._caps_map = capabilities_map
+        super().__init__(api_key="test-key", base_url="http://127.0.0.1:9999/v1")
+        if fake_client is not None:
+            self._client = fake_client
+
+    def get_provider_type(self) -> ProviderType:
+        return ProviderType.CUSTOM
+
+    def get_all_model_capabilities(self) -> dict[str, ModelCapabilities]:
+        return self._caps_map
+
+
+def _make_caps(model_name: str, *, thinking: bool = True, default_effort: str | None = None) -> ModelCapabilities:
+    return ModelCapabilities(
+        provider=ProviderType.CUSTOM,
+        model_name=model_name,
+        friendly_name=model_name,
+        context_window=200000,
+        max_output_tokens=32768,
+        supports_extended_thinking=thinking,
+        supports_streaming=True,
+        default_reasoning_effort=default_effort,
+    )
+
+
+def _fake_stream_chunk(
+    *,
+    content: str | None = None,
+    reasoning_content: str | None = None,
+    finish_reason: str | None = None,
+    model: str = "gpt-5.2",
+    usage=None,
+):
+    delta = types.SimpleNamespace(content=content, reasoning_content=reasoning_content)
+    choice = types.SimpleNamespace(delta=delta, finish_reason=finish_reason)
+    return types.SimpleNamespace(
+        id="chatcmpl-test",
+        created=1700000000,
+        model=model,
+        choices=[choice],
+        usage=usage,
+    )
+
+
+def _fake_usage(prompt=120, completion=80, cached=40, reasoning=50, total=200):
+    return types.SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        prompt_tokens_details=types.SimpleNamespace(cached_tokens=cached),
+        completion_tokens_details=types.SimpleNamespace(reasoning_tokens=reasoning),
+    )
+
+
+def _set_test_env(mapping: dict[str, str]):
+    env_utils.reload_env({"PAL_MCP_FORCE_ENV_OVERRIDE": "true", **mapping})
+
+
+class TestReasoningEffortPolicy(unittest.TestCase):
+    def setUp(self):
+        _set_test_env({})
+
+    def test_floor_blocks_downgrade_and_allows_upgrade(self):
+        _set_test_env({"DEFAULT_REASONING_EFFORT": "xhigh", "REASONING_EFFORT_POLICY": "floor"})
+        caps = _make_caps("gpt-5.2")
+
+        # Explicit downgrade to medium is lifted to xhigh floor
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2", caps, "medium", thinking_mode_explicit=True),
+            ("xhigh", "xhigh"),
+        )
+        # Explicit upgrade to max is allowed
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2", caps, "max", thinking_mode_explicit=True),
+            ("max", "max"),
+        )
+
+    def test_lock_and_override_policies(self):
+        caps = _make_caps("gpt-5.2")
+
+        _set_test_env({"DEFAULT_REASONING_EFFORT": "xhigh", "REASONING_EFFORT_POLICY": "lock"})
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2", caps, "max", thinking_mode_explicit=True),
+            ("xhigh", "xhigh"),
+        )
+
+        _set_test_env({"DEFAULT_REASONING_EFFORT": "xhigh", "REASONING_EFFORT_POLICY": "override"})
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2", caps, "low", thinking_mode_explicit=True),
+            ("low", "low"),
+        )
+
+    def test_inline_cpa_suffix_and_off_and_model_family_clamping(self):
+        caps = _make_caps("gpt-5.2")
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2(high)", caps, "low", thinking_mode_explicit=True),
+            (None, "high"),
+        )
+
+        off_caps = _make_caps("gpt-5.2", default_effort="off")
+        self.assertEqual(
+            OpenAICompatibleProvider._resolve_reasoning_effort("gpt-5.2", off_caps, "xhigh", thinking_mode_explicit=True),
+            (None, None),
+        )
+
+        # GPT-6 rejects none/minimal -> low; legacy O-series clamps xhigh/max -> high
+        self.assertEqual(OpenAICompatibleProvider._normalize_effort_for_model("minimal", "gpt-6-demo"), "low")
+        self.assertEqual(OpenAICompatibleProvider._normalize_effort_for_model("xhigh", "gpt-6-demo"), "xhigh")
+        self.assertEqual(OpenAICompatibleProvider._normalize_effort_for_model("xhigh", "o3-mini"), "high")
+        self.assertEqual(OpenAICompatibleProvider._normalize_effort_for_model("none", "o3-mini"), "low")
+
+
+class TestStreamingAnd400Adaptation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = Path(self.tmp.name) / "usage_history.jsonl"
+        os.environ["PAL_USAGE_LOG_PATH"] = str(self.log_path)
+        os.environ["PAL_LOG_PROMPT_PREVIEW"] = "false"
+        _set_test_env(
+            {
+                "PAL_OPENAI_INTERNAL_STREAMING": "true",
+                "DEFAULT_REASONING_EFFORT": "xhigh",
+                "REASONING_EFFORT_POLICY": "floor",
+            }
+        )
+
+    def tearDown(self):
+        os.environ.pop("PAL_USAGE_LOG_PATH", None)
+        os.environ.pop("PAL_LOG_PROMPT_PREVIEW", None)
+        self.tmp.cleanup()
+
+    def test_sse_assembly_ttft_reasoning_chars_and_privacy(self):
+        secret_thought = "TOP_SECRET_CHAIN_OF_THOUGHT_DO_NOT_LOG"
+        chunks = [
+            _fake_stream_chunk(reasoning_content=secret_thought),
+            _fake_stream_chunk(content="Hello "),
+            _fake_stream_chunk(content="world!", finish_reason="stop", usage=_fake_usage()),
+        ]
+        captured_kwargs = []
+
+        def fake_create(**kwargs):
+            captured_kwargs.append(dict(kwargs))
+            return iter(chunks)
+
+        fake_client = types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=fake_create))
+        )
+        provider = _DummyOpenAIProvider({"gpt-5.2": _make_caps("gpt-5.2")}, fake_client=fake_client)
+        usage_logger.wrap_provider_for_usage_logging(provider)
+
+        resp = provider.generate_content(prompt="Say hello", model_name="gpt-5.2")
+        self.assertEqual(resp.content, "Hello world!")
+        self.assertTrue(captured_kwargs[0]["stream"])
+        self.assertEqual(captured_kwargs[0]["stream_options"], {"include_usage": True})
+        self.assertEqual(captured_kwargs[0]["reasoning_effort"], "xhigh")
+        self.assertTrue(resp.metadata["internal_stream"])
+        self.assertIsNotNone(resp.metadata["ttft_ms"])
+        self.assertGreaterEqual(resp.metadata["ttft_ms"], 0)
+        self.assertEqual(resp.metadata["reasoning_chars"], len(secret_thought))
+        self.assertEqual(resp.metadata["retry_count"], 0)
+
+        # Verify JSONL recorded numeric stats ONLY — never the raw reasoning text
+        raw_log = self.log_path.read_text(encoding="utf-8")
+        self.assertNotIn(secret_thought, raw_log)
+        rec = json.loads(raw_log.strip().splitlines()[-1])
+        self.assertEqual(rec["reasoning_chars"], len(secret_thought))
+        self.assertEqual(rec["reasoning_tokens"], 50)
+        self.assertEqual(rec["cached_tokens"], 40)
+        self.assertTrue(rec["internal_stream"])
+        self.assertIsNotNone(rec["ttft_ms"])
+        self.assertEqual(rec["prompt_preview"], "")
+
+    def test_400_adaptation_for_stream_options_and_reasoning_effort(self):
+        calls = []
+
+        class BadReq400(Exception):
+            status_code = 400
+
+        def fake_create(**kwargs):
+            calls.append(dict(kwargs))
+            if "stream_options" in kwargs:
+                raise BadReq400("400 extra_forbidden: stream_options not supported")
+            if kwargs.get("reasoning_effort") == "xhigh":
+                raise BadReq400("400 invalid reasoning_effort value 'xhigh'")
+            return iter([_fake_stream_chunk(content="Adapted OK", finish_reason="stop", usage=_fake_usage())])
+
+        fake_client = types.SimpleNamespace(
+            chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=fake_create))
+        )
+        provider = _DummyOpenAIProvider({"gpt-5.2": _make_caps("gpt-5.2")}, fake_client=fake_client)
+        resp = provider.generate_content(prompt="Test adapt", model_name="gpt-5.2")
+
+        self.assertEqual(resp.content, "Adapted OK")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2].get("reasoning_effort"), "high")
+        self.assertNotIn("stream_options", calls[2])
+        self.assertEqual(resp.metadata["reasoning_effort"], "high")
+
+
+class TestUsageLoggerSafetyAndConcurrency(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = Path(self.tmp.name) / "usage_history.jsonl"
+        os.environ["PAL_USAGE_LOG_PATH"] = str(self.log_path)
+
+    def tearDown(self):
+        os.environ.pop("PAL_USAGE_LOG_PATH", None)
+        os.environ.pop("PAL_LOG_PROMPT_PREVIEW", None)
+        self.tmp.cleanup()
+
+    def test_telemetry_failure_never_breaks_provider_response(self):
+        class GoodProvider:
+            FRIENDLY_NAME = "Good"
+
+            def get_provider_type(self):
+                return ProviderType.CUSTOM
+
+            def generate_content(self, prompt, model_name, **kwargs):
+                return ModelResponse(
+                    content="Safe output",
+                    usage={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                    model_name=model_name,
+                    friendly_name="Good",
+                    provider=ProviderType.CUSTOM,
+                )
+
+        provider = usage_logger.wrap_provider_for_usage_logging(GoodProvider())
+        with patch.object(usage_logger, "append_usage_record", side_effect=OSError("disk full")):
+            resp = provider.generate_content(prompt="hello", model_name="gpt-5.2")
+        self.assertEqual(resp.content, "Safe output")
+
+    def test_secret_redaction_and_unicode_line_separator_escaping(self):
+        os.environ["PAL_LOG_PROMPT_PREVIEW"] = "true"
+        token, ctx = usage_logger.begin_tool_context(
+            "chat",
+            {
+                "prompt": "Key sk-proj-ABCDEF1234567890abcd and Bearer secret_token_123456789 \u2028 line2 \u2029 line3"
+            },
+        )
+        try:
+            self.assertNotIn("ABCDEF1234567890abcd", ctx["prompt_preview"])
+            self.assertNotIn("secret_token_123456789", ctx["prompt_preview"])
+            self.assertIn("[REDACTED", ctx["prompt_preview"])
+            dumped = usage_logger._dumps_jsonl_line({"text": "a\u2028b\u2029c"})
+            self.assertNotIn("\u2028", dumped)
+            self.assertNotIn("\u2029", dumped)
+            self.assertIn("\\u2028", dumped)
+            self.assertIn("\\u2029", dumped)
+        finally:
+            usage_logger.end_tool_context(token, ctx)
+
+    def test_append_only_link_event(self):
+        class OkProvider:
+            FRIENDLY_NAME = "Ok"
+
+            def get_provider_type(self):
+                return ProviderType.CUSTOM
+
+            def generate_content(self, prompt, model_name, **kwargs):
+                return ModelResponse(
+                    content="ok",
+                    usage={"input_tokens": 5, "output_tokens": 5, "total_tokens": 10},
+                    model_name=model_name,
+                    friendly_name="Ok",
+                    provider=ProviderType.CUSTOM,
+                )
+
+        provider = usage_logger.wrap_provider_for_usage_logging(OkProvider())
+        tok, ctx = usage_logger.begin_tool_context("chat", {"prompt": "hi"})
+        provider.generate_content(prompt="hi", model_name="gpt-5.2")
+        fake_result = [types.SimpleNamespace(text=json.dumps({"continuation_id": "thread-abc-123"}))]
+        usage_logger.end_tool_context(tok, ctx, result=fake_result)
+
+        lines = [json.loads(ln) for ln in self.log_path.read_text(encoding="utf-8").strip().split("\n")]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["record_type"], "call")
+        self.assertEqual(lines[1]["record_type"], "link")
+        self.assertEqual(lines[1]["continuation_id"], "thread-abc-123")
+        self.assertEqual(lines[1]["record_ids"], [lines[0]["id"]])
+
+    def test_concurrent_contextvars_isolation(self):
+        class SlowProvider:
+            FRIENDLY_NAME = "Slow"
+
+            def get_provider_type(self):
+                return ProviderType.CUSTOM
+
+            def generate_content(self, prompt, model_name, **kwargs):
+                time.sleep(0.05)
+                return ModelResponse(
+                    content=f"echo:{prompt}",
+                    usage={"input_tokens": 10, "output_tokens": 10, "total_tokens": 20},
+                    model_name=model_name,
+                    friendly_name="Slow",
+                    provider=ProviderType.CUSTOM,
+                )
+
+        provider = usage_logger.wrap_provider_for_usage_logging(SlowProvider())
+
+        async def _run_one(tool_name: str, model_name: str):
+            tok, ctx = usage_logger.begin_tool_context(tool_name, {"continuation_id": f"cid-{tool_name}"})
+            try:
+                return await run_in_thread_with_context(provider.generate_content, prompt=tool_name, model_name=model_name)
+            finally:
+                usage_logger.end_tool_context(tok, ctx)
+
+        async def _main():
+            return await asyncio.gather(
+                _run_one("codereview", "gpt-5.2"),
+                _run_one("thinkdeep", "claude-sonnet-4-5"),
+            )
+
+        res = asyncio.run(_main())
+        self.assertEqual([r.content for r in res], ["echo:codereview", "echo:thinkdeep"])
+        recs = [json.loads(ln) for ln in self.log_path.read_text(encoding="utf-8").strip().split("\n")]
+        by_tool = {r["tool_name"]: r for r in recs}
+        self.assertEqual(by_tool["codereview"]["continuation_id"], "cid-codereview")
+        self.assertEqual(by_tool["thinkdeep"]["continuation_id"], "cid-thinkdeep")
+        self.assertNotEqual(by_tool["codereview"]["call_group_id"], by_tool["thinkdeep"]["call_group_id"])
+
+
+class TestFallbackAndParallelConsensus(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log_path = Path(self.tmp.name) / "usage_history.jsonl"
+        os.environ["PAL_USAGE_LOG_PATH"] = str(self.log_path)
+        _set_test_env({})
+
+    def tearDown(self):
+        os.environ.pop("PAL_USAGE_LOG_PATH", None)
+        _set_test_env({})
+        self.tmp.cleanup()
+
+    def test_fallback_model_switches_on_503_and_skips_on_400(self):
+        class FailingPrimary:
+            FRIENDLY_NAME = "Primary"
+
+            def __init__(self, exc):
+                self._exc = exc
+
+            def get_provider_type(self):
+                return ProviderType.CUSTOM
+
+            def _resolve_model_name(self, name):
+                return name
+
+            def generate_content(self, prompt, model_name, **kwargs):
+                err = self._exc
+                err._pal_retry_count = 3
+                raise err
+
+        class HealthyBackup:
+            FRIENDLY_NAME = "Backup"
+
+            def get_provider_type(self):
+                return ProviderType.CUSTOM
+
+            def _resolve_model_name(self, name):
+                return name
+
+            def get_capabilities(self, name):
+                return _make_caps(name)
+
+            def generate_content(self, prompt, model_name, **kwargs):
+                return ModelResponse(
+                    content="Recovered by backup",
+                    usage={"input_tokens": 30, "output_tokens": 20, "total_tokens": 50},
+                    model_name=model_name,
+                    friendly_name="Backup",
+                    provider=ProviderType.CUSTOM,
+                    metadata={"model": model_name, "reasoning_effort": "xhigh", "internal_stream": True, "ttft_ms": 120},
+                )
+
+        _set_test_env({"PAL_FALLBACK_MODEL": "gpt-6-backup"})
+        primary_503 = usage_logger.wrap_provider_for_usage_logging(
+            FailingPrimary(RuntimeError("Custom API error after 4 attempts: 503 Service temporarily unavailable"))
+        )
+        backup = usage_logger.wrap_provider_for_usage_logging(HealthyBackup())
+
+        with patch.object(ModelProviderRegistry, "get_provider_for_model", return_value=backup):
+            tok, ctx = usage_logger.begin_tool_context("chat", {})
+            try:
+                resp = asyncio.run(generate_content_async(primary_503, prompt="ping", model_name="gpt-6-primary"))
+            finally:
+                usage_logger.end_tool_context(tok, ctx)
+
+        self.assertEqual(resp.content, "Recovered by backup")
+        self.assertEqual(resp.metadata["fallback_from"], "gpt-6-primary")
+
+        recs = [json.loads(ln) for ln in self.log_path.read_text(encoding="utf-8").strip().split("\n")]
+        self.assertEqual(len(recs), 2)
+        self.assertEqual(recs[0]["status"], "error")
+        self.assertEqual(recs[0]["retry_count"], 3)
+        self.assertEqual(recs[1]["status"], "ok")
+        self.assertEqual(recs[1]["model_requested"], "gpt-6-primary")
+        self.assertEqual(recs[1]["model_used"], "gpt-6-backup")
+        self.assertEqual(recs[1]["fallback_from"], "gpt-6-primary")
+        self.assertEqual(recs[0]["call_group_id"], recs[1]["call_group_id"])
+
+        # Permanent 400 error MUST NOT trigger fallback
+        err_400 = RuntimeError("Error code: 400 - invalid request")
+        self.assertFalse(is_transient_service_error(err_400))
+        primary_400 = FailingPrimary(err_400)
+        with patch.object(ModelProviderRegistry, "get_provider_for_model", return_value=backup) as mock_get:
+            with self.assertRaises(RuntimeError):
+                asyncio.run(generate_content_async(primary_400, prompt="ping", model_name="gpt-6-primary"))
+            mock_get.assert_not_called()
+
+    def test_consensus_concurrency_parallel_and_sequential(self):
+        _set_test_env({"PAL_CONSENSUS_CONCURRENCY": "2"})
+        self.assertEqual(get_consensus_concurrency(), 2)
+        _set_test_env({"PAL_CONSENSUS_CONCURRENCY": "99"})
+        self.assertEqual(get_consensus_concurrency(), 5)
+        _set_test_env({"PAL_CONSENSUS_CONCURRENCY": "0"})
+        self.assertEqual(get_consensus_concurrency(), 1)
+
+        # Parallel step 1 executes both models concurrently
+        _set_test_env({"PAL_CONSENSUS_CONCURRENCY": "2"})
+        tool = ConsensusTool()
+        active_lock = threading.Lock()
+        active_now = {"count": 0, "peak": 0}
+
+        async def fake_consult(mc, request, original_proposal=None):
+            def _blocking():
+                with active_lock:
+                    active_now["count"] += 1
+                    active_now["peak"] = max(active_now["peak"], active_now["count"])
+                time.sleep(0.08)
+                with active_lock:
+                    active_now["count"] -= 1
+                return {
+                    "model": mc["model"],
+                    "stance": mc.get("stance", "neutral"),
+                    "status": "success",
+                    "verdict": f"verdict:{mc['model']}:{mc.get('stance')}",
+                }
+
+            return await run_in_thread_with_context(_blocking)
+
+        tool._consult_model = fake_consult
+        out = asyncio.run(
+            tool.execute_workflow(
+                {
+                    "step": "Evaluate adopting event sourcing",
+                    "step_number": 1,
+                    "total_steps": 2,
+                    "next_step_required": True,
+                    "findings": "Initial neutral assessment",
+                    "models": [
+                        {"model": "gpt-5.2", "stance": "for"},
+                        {"model": "claude-sonnet-4-5", "stance": "against"},
+                    ],
+                }
+            )
+        )
+        payload = json.loads(out[0].text)
+        self.assertTrue(payload["consensus_complete"])
+        self.assertTrue(payload["parallel_execution"])
+        self.assertFalse(payload["next_step_required"])
+        self.assertEqual(len(payload["model_responses"]), 2)
+        self.assertEqual(payload["model_responses"][0]["model"], "gpt-5.2")
+        self.assertEqual(payload["model_responses"][1]["model"], "claude-sonnet-4-5")
+        self.assertGreaterEqual(active_now["peak"], 2)
+
+        # Sequential mode (PAL_CONSENSUS_CONCURRENCY=1) consults one model per step
+        _set_test_env({"PAL_CONSENSUS_CONCURRENCY": "1"})
+        seq_tool = ConsensusTool()
+        seq_tool._consult_model = fake_consult
+        out_seq = asyncio.run(
+            seq_tool.execute_workflow(
+                {
+                    "step": "Evaluate adopting event sourcing",
+                    "step_number": 1,
+                    "total_steps": 2,
+                    "next_step_required": True,
+                    "findings": "Initial neutral assessment",
+                    "models": [
+                        {"model": "gpt-5.2", "stance": "for"},
+                        {"model": "claude-sonnet-4-5", "stance": "against"},
+                    ],
+                }
+            )
+        )
+        seq_payload = json.loads(out_seq[0].text)
+        self.assertTrue(seq_payload["next_step_required"])
+        self.assertNotIn("parallel_execution", seq_payload)
+        self.assertEqual(seq_payload["model_consulted"], "gpt-5.2")
+        self.assertEqual(len(seq_payload["accumulated_responses"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

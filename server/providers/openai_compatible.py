@@ -4,6 +4,7 @@ import copy
 import ipaddress
 import logging
 import re
+import time
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -183,8 +184,34 @@ class OpenAICompatibleProvider(ModelProvider):
             return "low"
         return None
 
-    def _consume_chat_stream(self, stream_obj, resolved_model: str) -> tuple[str, Optional[str], str, Optional[str], int, dict[str, int]]:
-        """Assemble an OpenAI SSE chat completion stream into final text, metadata, and usage."""
+    @staticmethod
+    def _extract_reasoning_text_length(obj) -> int:
+        """Return character count of reasoning fields on a delta/message without persisting text."""
+        if obj is None:
+            return 0
+        total = 0
+        seen: set[int] = set()
+        for field in ("reasoning_content", "reasoning"):
+            val = getattr(obj, field, None)
+            if isinstance(val, str) and val and id(val) not in seen:
+                seen.add(id(val))
+                total += len(val)
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict):
+            for field in ("reasoning_content", "reasoning"):
+                val = extra.get(field)
+                if isinstance(val, str) and val and id(val) not in seen:
+                    seen.add(id(val))
+                    total += len(val)
+        return total
+
+    def _consume_chat_stream(
+        self,
+        stream_obj,
+        resolved_model: str,
+        request_started: Optional[float] = None,
+    ) -> tuple[str, Optional[str], str, Optional[str], int, dict[str, int], dict[str, Optional[int]]]:
+        """Assemble an OpenAI SSE chat completion stream into final text, metadata, usage, and stream stats."""
         content_parts: list[str] = []
         finish_reason: Optional[str] = None
         resp_model: str = resolved_model
@@ -192,9 +219,16 @@ class OpenAICompatibleProvider(ModelProvider):
         resp_created: int = 0
         usage: dict[str, int] = {}
         saw_any_chunk = False
+        first_chunk_ms: Optional[int] = None
+        ttft_ms: Optional[int] = None
+        reasoning_chars = 0
 
         for chunk in stream_obj:
-            saw_any_chunk = True
+            now_ms = int((time.perf_counter() - request_started) * 1000) if request_started is not None else None
+            if not saw_any_chunk:
+                saw_any_chunk = True
+                if now_ms is not None:
+                    first_chunk_ms = max(0, now_ms)
             c_model = getattr(chunk, "model", None)
             if c_model:
                 resp_model = c_model
@@ -215,8 +249,13 @@ class OpenAICompatibleProvider(ModelProvider):
                 first = choices[0]
                 delta = getattr(first, "delta", None)
                 piece = getattr(delta, "content", None) if delta is not None else None
+                chunk_reasoning_len = self._extract_reasoning_text_length(delta)
+                if chunk_reasoning_len > 0:
+                    reasoning_chars += chunk_reasoning_len
                 if isinstance(piece, str) and piece:
                     content_parts.append(piece)
+                if ttft_ms is None and now_ms is not None and ((isinstance(piece, str) and piece) or chunk_reasoning_len > 0):
+                    ttft_ms = max(0, now_ms)
                 fr = getattr(first, "finish_reason", None)
                 if fr:
                     finish_reason = fr
@@ -224,7 +263,14 @@ class OpenAICompatibleProvider(ModelProvider):
         if not saw_any_chunk:
             raise ValueError(f"Provider returned empty stream for model '{resolved_model}'")
 
-        return "".join(content_parts), finish_reason, resp_model, resp_id, resp_created, usage
+        if ttft_ms is None:
+            ttft_ms = first_chunk_ms
+
+        stream_stats = {
+            "ttft_ms": ttft_ms,
+            "reasoning_chars": reasoning_chars,
+        }
+        return "".join(content_parts), finish_reason, resp_model, resp_id, resp_created, usage, stream_stats
 
     def __init__(self, api_key: str, base_url: str = None, **kwargs):
         """Initialize the provider with API key and optional base URL.
@@ -699,6 +745,8 @@ class OpenAICompatibleProvider(ModelProvider):
                     "endpoint": "responses",
                     "reasoning_effort": telemetry_effort,
                     "thinking_mode": kwargs.get("thinking_mode"),
+                    "retry_count": max(0, attempt_counter["value"] - 1),
+                    "internal_stream": False,
                 },
             )
 
@@ -713,7 +761,10 @@ class OpenAICompatibleProvider(ModelProvider):
             attempts = max(attempt_counter["value"], 1)
             error_msg = f"responses endpoint error after {attempts} attempt{'s' if attempts > 1 else ''}: {exc}"
             logging.error(error_msg)
-            raise RuntimeError(error_msg) from exc
+            err = RuntimeError(error_msg)
+            err._pal_retry_count = max(0, attempts - 1)
+            err._pal_internal_stream = False
+            raise err from exc
 
     def generate_content(
         self,
@@ -939,12 +990,14 @@ class OpenAICompatibleProvider(ModelProvider):
                         raise
                 return self.client.chat.completions.create(**_build_params())
 
+            attempt_started = time.perf_counter()
             response = _invoke_with_400_adaptation()
+            retry_count = max(0, attempt_counter["value"] - 1)
 
             # Assemble SSE stream when streaming; tolerate gateways that ignore stream=True and return ChatCompletion
             if use_internal_stream and hasattr(response, "__iter__") and not hasattr(response, "choices"):
-                content, finish_reason, resp_model, resp_id, resp_created, usage = self._consume_chat_stream(
-                    response, resolved_model
+                content, finish_reason, resp_model, resp_id, resp_created, usage, stream_stats = (
+                    self._consume_chat_stream(response, resolved_model, request_started=attempt_started)
                 )
                 return ModelResponse(
                     content=content,
@@ -960,6 +1013,9 @@ class OpenAICompatibleProvider(ModelProvider):
                         "reasoning_effort": telemetry_effort,
                         "thinking_mode": kwargs.get("thinking_mode"),
                         "internal_stream": True,
+                        "ttft_ms": stream_stats["ttft_ms"],
+                        "reasoning_chars": stream_stats["reasoning_chars"],
+                        "retry_count": retry_count,
                     },
                 )
 
@@ -969,6 +1025,7 @@ class OpenAICompatibleProvider(ModelProvider):
             first_choice = choices[0]
             message = getattr(first_choice, "message", None)
             content = getattr(message, "content", None) if message is not None else None
+            reasoning_chars = self._extract_reasoning_text_length(message)
             usage = self._extract_usage(response)
 
             return ModelResponse(
@@ -985,6 +1042,9 @@ class OpenAICompatibleProvider(ModelProvider):
                     "reasoning_effort": telemetry_effort,
                     "thinking_mode": kwargs.get("thinking_mode"),
                     "internal_stream": False,
+                    "ttft_ms": None,
+                    "reasoning_chars": reasoning_chars,
+                    "retry_count": retry_count,
                 },
             )
 
@@ -1002,7 +1062,10 @@ class OpenAICompatibleProvider(ModelProvider):
                 f"{'s' if attempts > 1 else ''}: {exc}"
             )
             logging.error(error_msg)
-            raise RuntimeError(error_msg) from exc
+            err = RuntimeError(error_msg)
+            err._pal_retry_count = max(0, attempts - 1)
+            err._pal_internal_stream = bool(use_internal_stream)
+            raise err from exc
 
     def validate_parameters(self, model_name: str, temperature: float, **kwargs) -> None:
         """Validate model parameters.
@@ -1174,13 +1237,16 @@ class OpenAICompatibleProvider(ModelProvider):
             "connection",
             "network",
             "temporary",
+            "temporarily",
             "unavailable",
+            "overloaded",
             "retry",
             "408",  # Request timeout
             "500",  # Internal server error
             "502",  # Bad gateway
             "503",  # Service unavailable
             "504",  # Gateway timeout
+            "524",  # Cloudflare origin timeout
             "ssl",  # SSL errors
             "handshake",  # Handshake failures
         ]

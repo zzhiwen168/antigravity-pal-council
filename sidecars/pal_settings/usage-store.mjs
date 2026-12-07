@@ -359,6 +359,18 @@ function normalizeRecord(rec, trajectories, byId, pricingConfig) {
   const reasonTok = Math.max(0, Number(rec.reasoning_tokens) || 0);
   const totTok = Math.max(0, Number(rec.total_tokens) || (inTok + outTok));
   const latencyMs = Math.max(0, Number(rec.latency_ms) || 0);
+  const rawTtft = rec.ttft_ms;
+  const ttftMs =
+    rawTtft !== null && rawTtft !== undefined && rawTtft !== '' && Number.isFinite(Number(rawTtft)) && Number(rawTtft) >= 0
+      ? Math.round(Number(rawTtft))
+      : null;
+  const reasoningChars = Math.max(0, Number(rec.reasoning_chars) || 0);
+  const retryCount = Math.max(0, Number(rec.retry_count) || 0);
+  const internalStream = typeof rec.internal_stream === 'boolean' ? rec.internal_stream : null;
+  const fallbackFrom = String(rec.fallback_from || '').trim();
+  const fallbackReason = String(rec.fallback_reason || '').trim();
+  const cacheHitPct = inTok > 0 ? Math.round((Math.min(inTok, cachedTok) / inTok) * 1000) / 10 : null;
+  const thinkingRatioPct = outTok > 0 ? Math.round((reasonTok / outTok) * 1000) / 10 : null;
   const status = normalizeStatus(rec.status);
   const usageSource = status === 'error' && !rec.usage_source
     ? 'unknown'
@@ -394,8 +406,16 @@ function normalizeRecord(rec, trajectories, byId, pricingConfig) {
     cachedTokens: cachedTok,
     reasoningTokens: reasonTok,
     totalTokens: totTok,
+    cacheHitPct,
+    thinkingRatioPct,
     usageSource,
     latencyMs,
+    ttftMs,
+    reasoningChars,
+    retryCount,
+    internalStream,
+    fallbackFrom,
+    fallbackReason,
     status,
     error: String(rec.error || ''),
     estimatedCost: 0,
@@ -431,7 +451,10 @@ function applySecondaryFilters(records, filters) {
         r.toolName,
         r.conversationId,
         r.continuationId,
+        r.callGroupId,
         r.workspace,
+        r.fallbackFrom,
+        r.fallbackReason,
         r.error,
       ]
         .filter(Boolean)
@@ -456,6 +479,12 @@ function aggregateMetrics(records) {
   let pricedCalls = 0;
   let latencySum = 0;
   let latencyCount = 0;
+  let ttftSum = 0;
+  let ttftCount = 0;
+  let reasoningCalls = 0;
+  let fallbackCalls = 0;
+  let retriedCalls = 0;
+  const errorBreakdownMap = new Map();
 
   const modelMap = new Map();
   const sessionMap = new Map();
@@ -463,8 +492,11 @@ function aggregateMetrics(records) {
   const groupMap = new Map();
 
   for (const r of records) {
-    if (r.status === 'error') errorCalls += 1;
-    else if (r.status === 'blocked') blockedCalls += 1;
+    if (r.status === 'error') {
+      errorCalls += 1;
+      const errSig = String(r.error || 'Unknown error').split('\n')[0].slice(0, 72);
+      errorBreakdownMap.set(errSig, (errorBreakdownMap.get(errSig) || 0) + 1);
+    } else if (r.status === 'blocked') blockedCalls += 1;
     else okCalls += 1;
 
     inputTokens += r.inputTokens;
@@ -474,10 +506,17 @@ function aggregateMetrics(records) {
     totalTokens += r.totalTokens;
     estimatedCost += r.estimatedCost;
     if (r.priced) pricedCalls += 1;
+    if (r.reasoningTokens > 0) reasoningCalls += 1;
+    if (r.fallbackFrom) fallbackCalls += 1;
+    if (r.retryCount > 0) retriedCalls += 1;
 
     if (r.latencyMs > 0) {
       latencySum += r.latencyMs;
       latencyCount += 1;
+    }
+    if (r.ttftMs != null && r.ttftMs >= 0) {
+      ttftSum += r.ttftMs;
+      ttftCount += 1;
     }
 
     // By (provider, modelUsed)
@@ -496,11 +535,14 @@ function aggregateMetrics(records) {
         outputTokens: 0,
         cachedTokens: 0,
         reasoningTokens: 0,
+        reasoningCalls: 0,
         totalTokens: 0,
         estimatedCost: 0,
         pricedCalls: 0,
         latencySum: 0,
         latencyCount: 0,
+        ttftSum: 0,
+        ttftCount: 0,
       };
       modelMap.set(r.modelKey, m);
     }
@@ -512,12 +554,17 @@ function aggregateMetrics(records) {
     m.outputTokens += r.outputTokens;
     m.cachedTokens += r.cachedTokens;
     m.reasoningTokens += r.reasoningTokens;
+    if (r.reasoningTokens > 0) m.reasoningCalls += 1;
     m.totalTokens += r.totalTokens;
     m.estimatedCost += r.estimatedCost;
     if (r.priced) m.pricedCalls += 1;
     if (r.latencyMs > 0) {
       m.latencySum += r.latencyMs;
       m.latencyCount += 1;
+    }
+    if (r.ttftMs != null && r.ttftMs >= 0) {
+      m.ttftSum += r.ttftMs;
+      m.ttftCount += 1;
     }
 
     // By session
@@ -627,6 +674,10 @@ function aggregateMetrics(records) {
       ...m,
       estimatedCost: Math.round(m.estimatedCost * 1_000_000) / 1_000_000,
       avgLatencyMs: m.latencyCount > 0 ? Math.round(m.latencySum / m.latencyCount) : 0,
+      avgTtftMs: m.ttftCount > 0 ? Math.round(m.ttftSum / m.ttftCount) : null,
+      cacheHitPct: m.inputTokens > 0 ? Math.round((Math.min(m.inputTokens, m.cachedTokens) / m.inputTokens) * 1000) / 10 : 0,
+      avgReasoningTokens: m.reasoningCalls > 0 ? Math.round(m.reasoningTokens / m.reasoningCalls) : 0,
+      thinkingRatioPct: m.outputTokens > 0 ? Math.round((m.reasoningTokens / m.outputTokens) * 1000) / 10 : 0,
       sharePct: totalTokens > 0 ? Math.round((m.totalTokens / totalTokens) * 1000) / 10 : 0,
     }))
     .sort((a, b) => b.totalTokens - a.totalTokens || b.calls - a.calls);
@@ -672,6 +723,11 @@ function aggregateMetrics(records) {
     }))
     .sort((a, b) => b.lastTsMs - a.lastTsMs);
 
+  const errorBreakdown = [...errorBreakdownMap.entries()]
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5);
+
   return {
     summary: {
       totalCalls: records.length,
@@ -682,10 +738,18 @@ function aggregateMetrics(records) {
       outputTokens,
       cachedTokens,
       reasoningTokens,
+      reasoningCalls,
       totalTokens,
+      avgCacheHitPct: inputTokens > 0 ? Math.round((Math.min(inputTokens, cachedTokens) / inputTokens) * 1000) / 10 : 0,
+      avgReasoningTokens: reasoningCalls > 0 ? Math.round(reasoningTokens / reasoningCalls) : 0,
+      thinkingRatioPct: outputTokens > 0 ? Math.round((reasoningTokens / outputTokens) * 1000) / 10 : 0,
       estimatedCost: Math.round(estimatedCost * 1_000_000) / 1_000_000,
       pricedCalls,
       avgLatencyMs: latencyCount > 0 ? Math.round(latencySum / latencyCount) : 0,
+      avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+      fallbackCalls,
+      retriedCalls,
+      errorBreakdown,
       uniqueSessions: bySession.length,
       uniqueModels: byModel.length,
     },
@@ -867,8 +931,9 @@ export async function exportUsageRecords(serverDir, filters = {}, format = 'csv'
   const headers = [
     '时间', '所属会话', '匹配方式', '会话ID', '线程ID', '工作区',
     '工具', '模型', '请求模型', '思考档位', '提供商',
-    '总Token', '输入Token', '输出Token', '缓存Token', '思考Token', '用量来源',
-    `预估费用(${ds.pricingConfig.currency})`, '耗时ms', '状态', '错误信息', '提示词摘要',
+    '总Token', '输入Token', '输出Token', '缓存Token', '缓存命中率%', '思考Token', '思考占比%', '用量来源',
+    `预估费用(${ds.pricingConfig.currency})`, '耗时ms', '首字节TTFT(ms)', '重试次数', '内部流式', '降级来源', '降级原因',
+    '状态', '错误信息', '提示词摘要',
   ];
   const lines = [headers.map(csvCell).join(',')];
   for (const r of records) {
@@ -889,10 +954,17 @@ export async function exportUsageRecords(serverDir, filters = {}, format = 'csv'
         r.inputTokens,
         r.outputTokens,
         r.cachedTokens,
+        r.cacheHitPct != null ? r.cacheHitPct : '',
         r.reasoningTokens,
+        r.thinkingRatioPct != null ? r.thinkingRatioPct : '',
         r.usageSource,
         r.priced ? r.estimatedCost.toFixed(6) : '',
         r.latencyMs,
+        r.ttftMs != null ? r.ttftMs : '',
+        r.retryCount,
+        r.internalStream === null ? '' : (r.internalStream ? 'SSE' : 'non-stream'),
+        r.fallbackFrom,
+        r.fallbackReason,
         r.status,
         r.error,
         r.promptPreview,

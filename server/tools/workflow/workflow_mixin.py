@@ -1489,10 +1489,13 @@ class BaseWorkflowMixin(ABC):
             for warning in temp_warnings:
                 logger.warning(warning)
 
-            # Generate AI response - use request parameters if available
+            # Generate AI response off the event loop with optional fallback
+            from utils.execution_helpers import generate_content_async
+
             _stored_thinking = (getattr(self, "stored_request_params", None) or {}).get("thinking_mode")
             _explicit_thinking = bool(getattr(request, "thinking_mode", None) or _stored_thinking)
-            model_response = provider.generate_content(
+            model_response = await generate_content_async(
+                provider,
                 prompt=prompt,
                 model_name=model_name,
                 system_prompt=system_prompt,
@@ -1516,9 +1519,9 @@ class BaseWorkflowMixin(ABC):
                     analysis_result = json.loads(content)
                     return analysis_result
                 except json.JSONDecodeError as e:
-                    # Log the parse error with more details but don't fail
-                    logger.info(
-                        f"[{self.get_name()}] Expert analysis returned non-JSON response (this is OK for smaller models). "
+                    # Log at DEBUG to avoid noisy INFO spam on plain-text markdown analyses
+                    logger.debug(
+                        f"[{self.get_name()}] Expert analysis returned non-JSON response (plain-text fallback). "
                         f"Parse error: {str(e)}. Response length: {len(model_response.content)} chars."
                     )
                     logger.debug(f"First 500 chars of response: {model_response.content[:500]!r}")

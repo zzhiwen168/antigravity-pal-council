@@ -22,6 +22,8 @@
     'DEFAULT_THINKING_MODE_THINKDEEP',
     'DEFAULT_REASONING_EFFORT',
     'REASONING_EFFORT_POLICY',
+    'PAL_FALLBACK_MODEL',
+    'PAL_CONSENSUS_CONCURRENCY',
     'LOG_LEVEL',
   ];
 
@@ -65,6 +67,7 @@
     usageFilterStatus: '',
     usageSearch: '',
     usageView: 'flat',
+    expandedRecordIds: new Set(),
     trendMetric: 'tokens',
     usageReqSeq: 0,
     usageAbort: null,
@@ -404,9 +407,10 @@
         m.providerLabel ? `通道 ${m.providerLabel}` : null,
         `${formatInt(m.calls)} 次${m.errorCalls > 0 ? ` (失败 ${formatInt(m.errorCalls)})` : ''}${m.blockedCalls > 0 ? ` (拦截 ${formatInt(m.blockedCalls)})` : ''}`,
         `入 ${formatTokensCompact(m.inputTokens)} / 出 ${formatTokensCompact(m.outputTokens)}`,
-        m.cachedTokens > 0 ? `缓存 ${formatTokensCompact(m.cachedTokens)}` : null,
-        m.reasoningTokens > 0 ? `思考 ${formatTokensCompact(m.reasoningTokens)}` : null,
+        m.cachedTokens > 0 ? `缓存 ${formatTokensCompact(m.cachedTokens)} (${m.cacheHitPct ?? 0}%)` : null,
+        m.reasoningTokens > 0 ? `均思考 ${formatTokensCompact(m.avgReasoningTokens)} tok (占比 ${m.thinkingRatioPct ?? 0}%)` : null,
         m.estimatedCost > 0 ? `估费 ${formatCost(m.estimatedCost, currency)}` : null,
+        m.avgTtftMs != null ? `均首字 ${formatLatency(m.avgTtftMs)}` : null,
         `均耗时 ${formatLatency(m.avgLatencyMs)}`,
       ].filter(Boolean);
       for (const txt of parts) {
@@ -493,6 +497,93 @@
     }
   }
 
+  function buildDetailRowDom(r) {
+    const trDet = document.createElement('tr');
+    trDet.className = 'detail-row';
+    const td = document.createElement('td');
+    td.colSpan = 8;
+
+    const grid = document.createElement('div');
+    grid.className = 'detail-grid';
+
+    const addField = (label, value) => {
+      if (value === null || value === undefined || value === '') return;
+      const item = document.createElement('div');
+      item.className = 'detail-item';
+      const lbl = document.createElement('span');
+      lbl.className = 'detail-label';
+      lbl.textContent = label;
+      const val = document.createElement('span');
+      val.className = 'detail-value';
+      val.textContent = String(value);
+      item.append(lbl, val);
+      grid.appendChild(item);
+    };
+
+    addField('请求模型 → 实际模型', r.modelRequested && r.modelRequested !== r.modelUsed ? `${r.modelRequested} → ${r.modelUsed}` : r.modelUsed);
+    if (r.fallbackFrom) {
+      addField('自动降级', `由 ${r.fallbackFrom} 切换${r.fallbackReason ? ` (${r.fallbackReason})` : ''}`);
+    }
+    addField('思考档位', r.reasoningEffort || '—');
+    addField(
+      '思考深度',
+      r.reasoningTokens > 0
+        ? `${formatInt(r.reasoningTokens)} tok${r.thinkingRatioPct != null ? ` (占输出 ${r.thinkingRatioPct}%)` : ''}${r.reasoningChars > 0 ? ` · 流式 ${formatInt(r.reasoningChars)} 字符` : ''}`
+        : (r.reasoningChars > 0 ? `流式 ${formatInt(r.reasoningChars)} 字符` : '0')
+    );
+    addField(
+      '缓存命中率',
+      r.inputTokens > 0
+        ? `${r.cacheHitPct ?? 0}% (${formatInt(r.cachedTokens)} / ${formatInt(r.inputTokens)})`
+        : '—'
+    );
+    addField(
+      '耗时与传输',
+      `总 ${formatLatency(r.latencyMs)}${r.ttftMs != null ? ` · 首字 ${formatLatency(r.ttftMs)}` : ''} · ${
+        r.internalStream === true ? 'SSE 流式' : (r.internalStream === false ? '非流式' : '默认')
+      }${r.retryCount > 0 ? ` · 重试 ${r.retryCount} 次` : ''}`
+    );
+    addField('PAL 线程 (continuation_id)', r.continuationId || '—');
+    addField('调用组 (call_group_id)', r.callGroupId || '—');
+    if (r.workspace) addField('工作区', r.workspace);
+    if (r.conversationId) addField('Antigravity 会话 ID', r.conversationId);
+    addField('记录 ID', r.id || '—');
+
+    td.appendChild(grid);
+
+    if (r.error) {
+      const errBox = document.createElement('div');
+      errBox.className = 'detail-error';
+      errBox.textContent = `错误详情: ${r.error}`;
+      td.appendChild(errBox);
+    }
+
+    trDet.appendChild(td);
+    return trDet;
+  }
+
+  function renderErrorBreakdown(errorBreakdown) {
+    const bar = $('usage-error-breakdown');
+    if (!bar) return;
+    bar.innerHTML = '';
+    if (!Array.isArray(errorBreakdown) || errorBreakdown.length === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+    bar.classList.remove('hidden');
+    const title = document.createElement('span');
+    title.className = 'error-breakdown-title';
+    title.textContent = '高频错误分布:';
+    bar.appendChild(title);
+    for (const item of errorBreakdown) {
+      const chip = document.createElement('span');
+      chip.className = 'error-chip';
+      chip.textContent = `${item.count}× ${item.label}`;
+      chip.title = `${item.label} (${item.count} 次)`;
+      bar.appendChild(chip);
+    }
+  }
+
   function renderUsageFlatTable(currency) {
     const tbody = $('usage-records-tbody');
     tbody.innerHTML = '';
@@ -514,12 +605,19 @@
     }
 
     for (const r of records) {
+      const recKey = r.id || `${r.tsMs}-${r.modelUsed}-${r.latencyMs}`;
+      const isExpanded = state.expandedRecordIds.has(recKey);
       const tr = document.createElement('tr');
+      tr.className = `usage-row-clickable${isExpanded ? ' expanded' : ''}`;
+      tr.title = '点击展开/收起完整诊断详情';
 
       // Time
       const tdTime = document.createElement('td');
       tdTime.className = 'cell-time';
-      tdTime.textContent = formatLocalTime(r.tsMs, r.ts);
+      const chev = document.createElement('span');
+      chev.className = 'expand-chevron';
+      chev.textContent = isExpanded ? '▾' : '▸';
+      tdTime.append(chev, document.createTextNode(formatLocalTime(r.tsMs, r.ts)));
       tdTime.title = formatLocalTime(r.tsMs, r.ts, true);
 
       // Session
@@ -571,12 +669,23 @@
         ef.title = `本次调用实际发送的思考强度档位: ${r.reasoningEffort}`;
         mMain.appendChild(ef);
       }
+      if (r.fallbackFrom) {
+        const fb = document.createElement('span');
+        fb.className = 'match-tag tag-warn';
+        fb.style.marginLeft = '4px';
+        fb.textContent = '降级';
+        fb.title = `原请求模型 ${r.fallbackFrom} 瞬态失败后自动切换`;
+        mMain.appendChild(fb);
+      }
       if (r.modelRequested && r.modelRequested !== r.modelUsed) {
         mMain.title = `请求模型: ${r.modelRequested} → 实际响应: ${r.modelUsed}`;
       }
       const mSub = document.createElement('div');
       mSub.className = 'cell-sub';
-      mSub.textContent = r.providerLabel || r.provider || '—';
+      const subParts = [r.providerLabel || r.provider || '—'];
+      if (r.internalStream === true) subParts.push('SSE');
+      if (r.retryCount > 0) subParts.push(`重试×${r.retryCount}`);
+      mSub.textContent = subParts.join(' · ');
       tdModel.append(mMain, mSub);
 
       // Tokens
@@ -600,7 +709,7 @@
         tSub.textContent = '无用量数据';
       } else {
         const tokParts = [`入 ${formatInt(r.inputTokens)}`, `出 ${formatInt(r.outputTokens)}`];
-        if (r.cachedTokens > 0) tokParts.push(`缓 ${formatInt(r.cachedTokens)}`);
+        if (r.cachedTokens > 0) tokParts.push(`缓 ${r.cacheHitPct ?? 0}%`);
         if (r.reasoningTokens > 0) tokParts.push(`思 ${formatInt(r.reasoningTokens)}`);
         tSub.textContent = tokParts.join(' / ');
       }
@@ -611,10 +720,18 @@
       tdCost.className = 'num';
       tdCost.textContent = r.priced ? formatCost(r.estimatedCost, currency) : '—';
 
-      // Latency
+      // Latency + TTFT
       const tdLat = document.createElement('td');
       tdLat.className = 'num';
-      tdLat.textContent = formatLatency(r.latencyMs);
+      const latMain = document.createElement('div');
+      latMain.textContent = formatLatency(r.latencyMs);
+      tdLat.appendChild(latMain);
+      if (r.ttftMs != null) {
+        const latSub = document.createElement('div');
+        latSub.className = 'cell-sub';
+        latSub.textContent = `首字 ${formatLatency(r.ttftMs)}`;
+        tdLat.appendChild(latSub);
+      }
 
       // Status
       const tdStatus = document.createElement('td');
@@ -626,7 +743,18 @@
       tdStatus.appendChild(pill);
 
       tr.append(tdTime, tdSess, tdTool, tdModel, tdTok, tdCost, tdLat, tdStatus);
+      tr.addEventListener('click', () => {
+        if (state.expandedRecordIds.has(recKey)) {
+          state.expandedRecordIds.delete(recKey);
+        } else {
+          state.expandedRecordIds.add(recKey);
+        }
+        renderUsageFlatTable(currency);
+      });
       tbody.appendChild(tr);
+      if (isExpanded) {
+        tbody.appendChild(buildDetailRowDom(r));
+      }
     }
 
     const pgBar = $('usage-pagination-bar');
@@ -722,8 +850,8 @@
     kpiTok.title = `${formatInt(s.totalTokens || 0)} tokens`;
 
     const tokSub = [`入 ${formatTokensCompact(s.inputTokens)}`, `出 ${formatTokensCompact(s.outputTokens)}`];
-    if (s.cachedTokens > 0) tokSub.push(`缓存 ${formatTokensCompact(s.cachedTokens)}`);
-    if (s.reasoningTokens > 0) tokSub.push(`思考 ${formatTokensCompact(s.reasoningTokens)}`);
+    if (s.cachedTokens > 0) tokSub.push(`缓存命中 ${s.avgCacheHitPct ?? 0}%`);
+    if (s.avgReasoningTokens > 0) tokSub.push(`均思考 ${formatTokensCompact(s.avgReasoningTokens)}`);
     $('kpi-tokens-sub').textContent = tokSub.join(' · ');
 
     const kpiCost = $('kpi-cost');
@@ -743,7 +871,10 @@
     $('kpi-today-sub').textContent = `今日 ${formatInt(s.todayCalls)} 次${s.todayCost > 0 ? ` · ${formatCost(s.todayCost, currency)}` : ''}`;
 
     $('kpi-latency').textContent = formatLatency(s.avgLatencyMs);
-    $('kpi-coverage-sub').textContent = `${formatInt(s.uniqueSessions)} 个会话 · ${formatInt(s.uniqueModels)} 个模型`;
+    const covParts = [`${formatInt(s.uniqueSessions)} 会话`, `${formatInt(s.uniqueModels)} 模型`];
+    if (s.avgTtftMs != null) covParts.push(`均首字 ${formatLatency(s.avgTtftMs)}`);
+    if (s.fallbackCalls > 0) covParts.push(`降级 ${formatInt(s.fallbackCalls)} 次`);
+    $('kpi-coverage-sub').textContent = covParts.join(' · ');
 
     const isAllEmpty = (s.allTimeCalls || 0) === 0;
     $('usage-empty-state').classList.toggle('hidden', !isAllEmpty);
@@ -776,6 +907,7 @@
     renderTrendChart(data.timeline, currency);
     renderUsageByModel(data.byModel || [], currency);
     renderUsageBySession(data.bySession || [], currency);
+    renderErrorBreakdown(s.errorBreakdown || []);
 
     const isGrouped = state.usageView === 'grouped';
     $('usage-flat-wrap').classList.toggle('hidden', isGrouped);
@@ -1128,6 +1260,10 @@
       const o = document.createElement('option');
       o.value = v;
       dl.appendChild(o);
+    }
+    const probeInp = $('probe-model-name');
+    if (probeInp && !probeInp.value && state.models.length > 0 && state.models[0]?.model_name) {
+      probeInp.value = state.models[0].model_name;
     }
   }
 
@@ -1587,6 +1723,123 @@
     }
   }
 
+  function renderProbeResult(box, data) {
+    box.classList.remove('hidden');
+    box.innerHTML = '';
+
+    const badges = document.createElement('div');
+    badges.className = 'probe-badges';
+    const addPill = (text, cls = '') => {
+      const sp = document.createElement('span');
+      sp.className = `probe-pill${cls ? ` ${cls}` : ''}`;
+      sp.textContent = text;
+      badges.appendChild(sp);
+    };
+
+    if (!data?.ok) {
+      addPill(`探测失败${data?.status ? ` (HTTP ${data.status})` : ''}`, 'err');
+      if (data?.totalMs != null) addPill(`耗时 ${formatLatency(data.totalMs)}`);
+      box.appendChild(badges);
+      const errDiv = document.createElement('div');
+      errDiv.className = 'probe-notes';
+      errDiv.style.color = 'var(--danger)';
+      errDiv.textContent = data?.error || '未知探测错误';
+      box.appendChild(errDiv);
+      if (Array.isArray(data?.notes) && data.notes.length > 0) {
+        const nDiv = document.createElement('div');
+        nDiv.className = 'probe-notes';
+        nDiv.textContent = data.notes.join('；');
+        box.appendChild(nDiv);
+      }
+      return;
+    }
+
+    addPill(`连通正常 (TTFT ${formatLatency(data.ttftMs)} / 总 ${formatLatency(data.totalMs)})`, 'ok');
+    addPill(data.sseSupported ? 'SSE 流式: 支持' : 'SSE 流式: 服务端返回非流式', data.sseSupported ? 'ok' : 'warn');
+    addPill(data.includeUsageSupported ? 'include_usage: 支持' : 'include_usage: 未返回', data.includeUsageSupported ? 'ok' : 'warn');
+
+    if (data.reasoningEffortAccepted === true) {
+      addPill(`reasoning_effort=${data.effectiveEffort}: 支持`, 'ok');
+    } else if (data.reasoningEffortAccepted === 'downgraded') {
+      addPill(`reasoning_effort 降级至 ${data.effectiveEffort}`, 'warn');
+    } else if (data.reasoningEffortAccepted === false) {
+      addPill('reasoning_effort: 上游拒绝', 'warn');
+    } else {
+      addPill('reasoning_effort: 未测试');
+    }
+
+    if (data.usage) {
+      addPill(
+        data.reasoningTokensReported
+          ? `reasoning_tokens: ${formatInt(data.usage.reasoningTokens)}`
+          : 'reasoning_tokens: 0',
+        data.reasoningTokensReported ? 'ok' : ''
+      );
+      if (data.cachedTokensReported) {
+        addPill(`cached_tokens: ${formatInt(data.usage.cachedTokens)}`, 'ok');
+      }
+    }
+    if (data.reasoningStreamDetected) {
+      addPill('流式思考增量: 已检测到', 'ok');
+    }
+
+    box.appendChild(badges);
+
+    const metaLines = [];
+    if (data.responseModel) {
+      metaLines.push(`响应模型: ${data.responseModel}`);
+    }
+    if (data.usage) {
+      metaLines.push(`实测 Token: 入 ${formatInt(data.usage.inputTokens)} / 出 ${formatInt(data.usage.outputTokens)} / 总 ${formatInt(data.usage.totalTokens)}`);
+    }
+    if (Array.isArray(data.notes) && data.notes.length > 0) {
+      metaLines.push(...data.notes);
+    }
+    if (metaLines.length > 0) {
+      const notesEl = document.createElement('div');
+      notesEl.className = 'probe-notes';
+      notesEl.textContent = metaLines.join(' · ');
+      box.appendChild(notesEl);
+    }
+  }
+
+  async function probeCustomModel() {
+    const model = ($('probe-model-name')?.value || '').trim();
+    const reasoningEffort = $('probe-reasoning-effort')?.value ?? 'xhigh';
+    const box = $('custom-probe-result');
+    const btn = $('btn-probe-custom');
+    if (!model) {
+      showToast('请先输入要探测的模型 ID', 'err');
+      $('probe-model-name')?.focus();
+      return;
+    }
+    const body = {
+      provider: 'custom',
+      baseUrl: $('env-CUSTOM_API_URL').value.trim(),
+      model,
+      reasoningEffort,
+    };
+    const explicitKey = $('env-CUSTOM_API_KEY').value.trim();
+    if (explicitKey) body.apiKey = explicitKey;
+
+    if (btn) btn.disabled = true;
+    box.classList.remove('hidden');
+    box.textContent = `正在探测 ${model} (${reasoningEffort || '无 effort'})，预计 2–15 秒...`;
+    try {
+      const res = await fetch(apiUrl('/api/probe-model'), {
+        method: 'POST',
+        headers: buildHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      renderProbeResult(box, data);
+    } catch (err) {
+      renderProbeResult(box, { ok: false, error: `请求异常: ${err.message}` });
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function loadAll(catalogKey = state.currentCatalogKey) {
     try {
       const data = await apiFetch(`/api/state?catalog=${encodeURIComponent(catalogKey)}`);
@@ -1814,6 +2067,8 @@
         switchTab('models');
       }
     });
+
+    $('btn-probe-custom')?.addEventListener('click', probeCustomModel);
 
     document.querySelectorAll('.btn-test-provider').forEach((btn) => {
       btn.addEventListener('click', () => {

@@ -1,6 +1,7 @@
 """Base interfaces and common behaviour for model providers."""
 
 import logging
+import random
 import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Callable, Optional
@@ -223,7 +224,9 @@ class ModelProvider(ABC):
             "timeout",
             "connection",
             "temporary",
+            "temporarily",
             "unavailable",
+            "overloaded",
             "retry",
             "reset",
             "refused",
@@ -235,6 +238,7 @@ class ModelProvider(ABC):
             "502",
             "503",
             "504",
+            "524",
         ]
 
         return any(indicator in error_str for indicator in retryable_indicators)
@@ -246,6 +250,7 @@ class ModelProvider(ABC):
         max_attempts: int,
         delays: Optional[list[float]] = None,
         log_prefix: str = "",
+        jitter_ratio: float = 0.25,
     ):
         """Execute ``operation`` with retry semantics.
 
@@ -285,15 +290,19 @@ class ModelProvider(ABC):
                 delay = delays[delay_idx] if delay_idx >= 0 else 0.0
 
                 if delay > 0:
+                    effective_delay = float(delay)
+                    if jitter_ratio > 0:
+                        jitter_span = effective_delay * jitter_ratio
+                        effective_delay = max(0.05, effective_delay + random.uniform(-jitter_span, jitter_span))
                     logger.warning(
-                        "%s retryable error (attempt %s/%s): %s. Retrying in %ss...",
+                        "%s retryable error (attempt %s/%s): %s. Retrying in %.2fs...",
                         log_prefix or self.__class__.__name__,
                         attempt_number,
                         attempts,
                         exc,
-                        delay,
+                        effective_delay,
                     )
-                    time.sleep(delay)
+                    time.sleep(effective_delay)
                 else:
                     logger.warning(
                         "%s retryable error (attempt %s/%s): %s. Retrying...",

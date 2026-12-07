@@ -3,11 +3,12 @@
   "displayName": "PAL Multi-Model Council",
   "version": "9.8.2",
   "logo": "assets/logo.svg",
-  "description": "Multi-model deliberation, consensus, code review, and deep thinking via PAL MCP Server with a built-in PAL Council dashboard for call history, token & cost analytics, GPT/Codex reasoning effort tiers, API providers, and model catalogs.",
+  "description": "Multi-model deliberation, consensus, code review, and deep thinking via PAL MCP Server with a built-in PAL Council dashboard (call diagnostics, token/cost/TTFT analytics, one-click SSE + reasoning probe, fallback & concurrency controls) and on-demand dual-review engineering workflow skill.",
   "suggestedPrompts": [
     "使用 PAL 多模型共识（consensus）评审我当前的技术方案",
     "列出 PAL 当前已配置的外部模型（listmodels）",
-    "让外部模型对这段代码做一次跨模型代码审查（codereview）"
+    "让外部模型对这段代码做一次跨模型代码审查（codereview）",
+    "走 PAL 协同研发双审流程评审本次改动（pal-dev-workflow）"
   ],
   "author": {
     "name": "zzhiwen168 (based on BeehiveInnovations/pal-mcp-server)",

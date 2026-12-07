@@ -437,11 +437,14 @@ class SimpleTool(BaseTool):
             estimated_tokens = estimate_tokens(prompt)
             logger.debug(f"Prompt length: {len(prompt)} characters (~{estimated_tokens:,} tokens)")
 
-            # Generate content with provider abstraction
+            # Generate content off the event loop with optional fallback
+            from utils.execution_helpers import generate_content_async
+
             supports_thinking = capabilities.supports_extended_thinking or bool(
                 getattr(capabilities, "default_reasoning_effort", None)
             )
-            model_response = provider.generate_content(
+            model_response = await generate_content_async(
+                provider,
                 prompt=prompt,
                 model_name=self._current_model_name,
                 system_prompt=system_prompt,
@@ -460,7 +463,7 @@ class SimpleTool(BaseTool):
                 # Create model info for conversation tracking
                 model_info = {
                     "provider": provider,
-                    "model_name": self._current_model_name,
+                    "model_name": model_response.model_name or self._current_model_name,
                     "model_response": model_response,
                 }
 
@@ -499,7 +502,8 @@ class SimpleTool(BaseTool):
                         retry_prompt = f"{original_prompt}\n\nIMPORTANT: Please provide a substantive response. If you cannot respond to the above request, please explain why and suggest alternatives."
 
                         try:
-                            retry_response = provider.generate_content(
+                            retry_response = await generate_content_async(
+                                provider,
                                 prompt=retry_prompt,
                                 model_name=self._current_model_name,
                                 system_prompt=system_prompt,
@@ -517,7 +521,7 @@ class SimpleTool(BaseTool):
                                 # Update model info for the successful retry
                                 model_info = {
                                     "provider": provider,
-                                    "model_name": self._current_model_name,
+                                    "model_name": retry_response.model_name or self._current_model_name,
                                     "model_response": retry_response,
                                 }
 

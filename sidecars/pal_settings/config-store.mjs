@@ -31,6 +31,8 @@ export const ENV_KEYS = [
   'DEFAULT_REASONING_EFFORT',
   'REASONING_EFFORT_POLICY',
   'PAL_OPENAI_INTERNAL_STREAMING',
+  'PAL_FALLBACK_MODEL',
+  'PAL_CONSENSUS_CONCURRENCY',
   'DISABLED_TOOLS',
   'LOG_LEVEL',
   'PAL_LOG_PROMPT_PREVIEW',
@@ -163,6 +165,7 @@ export function readEnvConfig(serverDir) {
   if (!env.DEFAULT_REASONING_EFFORT) env.DEFAULT_REASONING_EFFORT = 'xhigh';
   if (!env.REASONING_EFFORT_POLICY) env.REASONING_EFFORT_POLICY = 'floor';
   if (!env.PAL_OPENAI_INTERNAL_STREAMING) env.PAL_OPENAI_INTERNAL_STREAMING = 'true';
+  if (!env.PAL_CONSENSUS_CONCURRENCY) env.PAL_CONSENSUS_CONCURRENCY = '2';
   if (!env.LOG_LEVEL) env.LOG_LEVEL = 'INFO';
   if (!env.PAL_LOG_PROMPT_PREVIEW) env.PAL_LOG_PROMPT_PREVIEW = 'false';
   return { envPath, env, revision: computeRevision(raw), rawParsed: parsed };
@@ -645,6 +648,314 @@ export async function fetchOpenAICompatibleModels(rawBaseUrl, apiKey) {
         ? '请求超时（15 秒）'
         : (err?.message?.includes('redirect') ? '上游返回了 HTTP 重定向，已出于安全原因拦截' : (err?.message || String(err))),
       models: [],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const VALID_PROBE_EFFORTS = new Set(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+function extractUsageFromObj(u) {
+  if (!u || typeof u !== 'object') return null;
+  const toNonNeg = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : null);
+  const inputTokens = toNonNeg(u.prompt_tokens ?? u.input_tokens);
+  const outputTokens = toNonNeg(u.completion_tokens ?? u.output_tokens);
+  const totalTokens = toNonNeg(u.total_tokens);
+  const cachedTokens = toNonNeg(
+    u.prompt_tokens_details?.cached_tokens ?? u.input_tokens_details?.cached_tokens
+  ) ?? 0;
+  const reasoningTokens = toNonNeg(
+    u.completion_tokens_details?.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens
+  ) ?? 0;
+  if (inputTokens === null && outputTokens === null && totalTokens === null) return null;
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: outputTokens ?? 0,
+    cachedTokens,
+    reasoningTokens,
+    totalTokens: totalTokens ?? ((inputTokens ?? 0) + (outputTokens ?? 0)),
+  };
+}
+
+async function readProbeStreamResponse(res, startedMs, maxBytes = MAX_REMOTE_RESPONSE_BYTES) {
+  const ct = String(res.headers.get('content-type') || '').toLowerCase();
+  const isEventStream = ct.includes('text/event-stream');
+
+  if (!isEventStream) {
+    const text = await readBoundedText(res, maxBytes);
+    const totalMs = Date.now() - startedMs;
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    if (json && typeof json === 'object') {
+      const msg = json.choices?.[0]?.message;
+      const reasoningChars =
+        (typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.length : 0) +
+        (typeof msg?.reasoning === 'string' ? msg.reasoning.length : 0);
+      return {
+        sseSupported: false,
+        ttftMs: totalMs,
+        totalMs,
+        responseModel: String(json.model || ''),
+        usage: extractUsageFromObj(json.usage),
+        reasoningChars,
+        rawText: text,
+        json,
+      };
+    }
+    return {
+      sseSupported: false,
+      ttftMs: totalMs,
+      totalMs,
+      responseModel: '',
+      usage: null,
+      reasoningChars: 0,
+      rawText: text,
+      json: null,
+    };
+  }
+
+  let ttftMs = null;
+  let firstChunkMs = null;
+  let responseModel = '';
+  let usage = null;
+  let reasoningChars = 0;
+  let sawEventData = false;
+  let totalBytes = 0;
+  let buffer = '';
+
+  const processLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '').trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    let obj;
+    try { obj = JSON.parse(payload); } catch { return; }
+    sawEventData = true;
+    const elapsed = Math.max(0, Date.now() - startedMs);
+    if (firstChunkMs === null) firstChunkMs = elapsed;
+    if (obj?.model && !responseModel) responseModel = String(obj.model);
+    if (obj?.usage) {
+      const extracted = extractUsageFromObj(obj.usage);
+      if (extracted) usage = extracted;
+    }
+    const delta = obj?.choices?.[0]?.delta;
+    if (delta && typeof delta === 'object') {
+      const rc = typeof delta.reasoning_content === 'string' ? delta.reasoning_content.length : 0;
+      const r = typeof delta.reasoning === 'string' ? delta.reasoning.length : 0;
+      const c = typeof delta.content === 'string' ? delta.content.length : 0;
+      reasoningChars += rc + r;
+      if (ttftMs === null && (c > 0 || rc > 0 || r > 0)) {
+        ttftMs = elapsed;
+      }
+    }
+  };
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          throw new Error(`上游响应超过大小限制 (${Math.round(maxBytes / 1024 / 1024)} MiB)`);
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+        for (const ln of lines) processLine(ln);
+      }
+      buffer += decoder.decode();
+      if (buffer) {
+        for (const ln of buffer.split('\n')) processLine(ln);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } else {
+    const txt = await readBoundedText(res, maxBytes);
+    for (const ln of txt.split('\n')) processLine(ln);
+  }
+
+  return {
+    sseSupported: sawEventData || isEventStream,
+    ttftMs: ttftMs ?? firstChunkMs ?? (Date.now() - startedMs),
+    totalMs: Date.now() - startedMs,
+    responseModel,
+    usage,
+    reasoningChars,
+    rawText: '',
+    json: null,
+  };
+}
+
+/**
+ * Send a tiny bounded Chat Completions SSE probe (`max_tokens: 16`) to verify:
+ * connectivity, TTFT, SSE streaming, `stream_options.include_usage`, `reasoning_effort`,
+ * and whether the gateway reports `reasoning_tokens` / `cached_tokens`.
+ * Enforces the same anti-SSRF / no-redirect / credential-binding rules as `/api/fetch-models`.
+ */
+export async function probeOpenAICompatibleModel(rawBaseUrl, apiKey, modelName, rawEffort = 'xhigh') {
+  const base = validateHttpUrl(rawBaseUrl);
+  const model = String(modelName || '').trim();
+  if (!model) {
+    const err = new Error('请先填写要探测的模型 ID');
+    err.statusCode = 400;
+    throw err;
+  }
+  const requestedEffort = String(rawEffort ?? '').trim().toLowerCase();
+  if (!VALID_PROBE_EFFORTS.has(requestedEffort)) {
+    const err = new Error(`不支持的思考强度档位: ${rawEffort}`);
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const chatUrl = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream, application/json',
+  };
+  if (apiKey && String(apiKey).trim()) {
+    headers.Authorization = `Bearer ${String(apiKey).trim()}`;
+  }
+
+  const notes = [];
+  let effectiveEffort = requestedEffort;
+  let useStream = true;
+  let useStreamOptions = true;
+  let reasoningEffortAccepted = requestedEffort ? null : 'skipped';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25000);
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const payload = {
+        model,
+        messages: [{ role: 'user', content: 'Reply OK.' }],
+        max_tokens: 16,
+        stream: useStream,
+      };
+      if (useStream && useStreamOptions) {
+        payload.stream_options = { include_usage: true };
+      }
+      if (effectiveEffort) {
+        payload.reasoning_effort = effectiveEffort;
+      }
+
+      const started = Date.now();
+      const res = await fetch(chatUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        redirect: 'error',
+        signal: controller.signal,
+      });
+
+      if (res.ok) {
+        const parsed = await readProbeStreamResponse(res, started);
+        if (requestedEffort) {
+          reasoningEffortAccepted = effectiveEffort === requestedEffort ? true : (effectiveEffort ? 'downgraded' : false);
+        }
+        const includeUsageSupported = Boolean(useStreamOptions && parsed.usage);
+        if (parsed.sseSupported && !parsed.usage) {
+          notes.push('SSE 流式成功，但上游未在流尾返回 usage 字段');
+        }
+        if (!parsed.sseSupported && useStream) {
+          notes.push('上游忽略 stream=true 并返回了普通 JSON 响应');
+        }
+        return {
+          ok: true,
+          httpStatus: 200,
+          status: res.status,
+          url: chatUrl,
+          requestedModel: model,
+          responseModel: parsed.responseModel || model,
+          requestedEffort,
+          effectiveEffort,
+          ttftMs: parsed.ttftMs,
+          totalMs: parsed.totalMs,
+          sseSupported: parsed.sseSupported,
+          includeUsageSupported,
+          reasoningEffortAccepted,
+          reasoningTokensReported: Boolean(parsed.usage && parsed.usage.reasoningTokens > 0),
+          cachedTokensReported: Boolean(parsed.usage && parsed.usage.cachedTokens > 0),
+          reasoningStreamDetected: parsed.reasoningChars > 0,
+          usage: parsed.usage,
+          notes,
+        };
+      }
+
+      const errText = await readBoundedText(res, 64 * 1024);
+      let errJson = null;
+      try { errJson = JSON.parse(errText); } catch {}
+      const detail = String(errJson?.error?.message || errJson?.message || errText.slice(0, 260) || `HTTP ${res.status}`);
+      const lowDetail = detail.toLowerCase();
+
+      if (res.status === 400 && attempt < 2) {
+        if (useStream && useStreamOptions && /(stream_options|include_usage|extra_forbidden|unrecognized)/i.test(lowDetail)) {
+          useStreamOptions = false;
+          notes.push('上游不支持 stream_options.include_usage，已降级重探');
+          continue;
+        }
+        if (useStream && /\bstream\b/i.test(lowDetail)) {
+          useStream = false;
+          useStreamOptions = false;
+          notes.push('上游不支持 stream=true，已切换非流式重探');
+          continue;
+        }
+        if (effectiveEffort && /(reasoning_effort|reasoning\.effort|reasoning|effort|extra_forbidden|unrecognized)/i.test(lowDetail)) {
+          if (effectiveEffort === 'xhigh' || effectiveEffort === 'max') {
+            notes.push(`上游拒绝 reasoning_effort='${effectiveEffort}'，已尝试降级为 'high'`);
+            effectiveEffort = 'high';
+            continue;
+          }
+          notes.push(`上游拒绝 reasoning_effort='${effectiveEffort}'，已去掉该字段重探`);
+          effectiveEffort = '';
+          continue;
+        }
+      }
+
+      return {
+        ok: false,
+        httpStatus: 502,
+        status: res.status,
+        url: chatUrl,
+        requestedModel: model,
+        requestedEffort,
+        effectiveEffort,
+        totalMs: Date.now() - started,
+        sseSupported: false,
+        includeUsageSupported: false,
+        reasoningEffortAccepted: false,
+        error: detail,
+        notes,
+      };
+    }
+    return {
+      ok: false,
+      httpStatus: 502,
+      status: 400,
+      url: chatUrl,
+      requestedModel: model,
+      error: '探测重试次数已耗尽',
+      notes,
+    };
+  } catch (err) {
+    const isTimeout = err?.name === 'AbortError';
+    return {
+      ok: false,
+      httpStatus: isTimeout ? 504 : 502,
+      status: 0,
+      url: chatUrl,
+      requestedModel: model,
+      error: isTimeout
+        ? '探测超时（25 秒）'
+        : (err?.message?.includes('redirect') ? '上游返回了 HTTP 重定向，已出于安全原因拦截' : (err?.message || String(err))),
+      notes,
     };
   } finally {
     clearTimeout(timer);

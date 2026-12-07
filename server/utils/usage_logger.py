@@ -46,6 +46,24 @@ _LOCK_STALE_SEC = 15.0
 _CURRENT_TOOL_CTX: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
     "pal_usage_tool_ctx", default=None
 )
+_FALLBACK_CTX: contextvars.ContextVar[Optional[dict[str, str]]] = contextvars.ContextVar(
+    "pal_usage_fallback_ctx", default=None
+)
+
+
+@contextlib.contextmanager
+def fallback_telemetry_context(fallback_from: str, fallback_reason: str = "") -> Iterator[None]:
+    """Tag a fallback invocation with original requested model and redacted failure reason."""
+    token = _FALLBACK_CTX.set(
+        {
+            "fallback_from": str(fallback_from or "").strip(),
+            "fallback_reason": _redact_secrets(str(fallback_reason or ""))[:140],
+        }
+    )
+    try:
+        yield
+    finally:
+        _FALLBACK_CTX.reset(token)
 
 _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1[REDACTED]"),
@@ -455,6 +473,12 @@ def _build_base_record(
         "total_tokens": 0,
         "usage_source": "unknown",
         "latency_ms": 0,
+        "ttft_ms": None,
+        "reasoning_chars": 0,
+        "retry_count": 0,
+        "internal_stream": None,
+        "fallback_from": "",
+        "fallback_reason": "",
         "status": "ok",
         "error": "",
     }
@@ -500,7 +524,8 @@ def record_cli_usage(
 
         append_usage_record(rec)
         if isinstance(ctx.get("record_ids"), list):
-            ctx["record_ids"].append(rec["id"])
+            with _WRITE_LOCK:
+                ctx["record_ids"].append(rec["id"])
     except Exception as exc:
         logger.debug("record_cli_usage failed: %s", exc)
 
@@ -525,6 +550,10 @@ def wrap_provider_for_usage_logging(provider: Any) -> Any:
 
         started = time.perf_counter()
         ctx = _CURRENT_TOOL_CTX.get() or {}
+        fb_ctx = _FALLBACK_CTX.get() or {}
+        fallback_from = str(fb_ctx.get("fallback_from") or "").strip()
+        fallback_reason = str(fb_ctx.get("fallback_reason") or "").strip()
+        effective_requested_model = fallback_from or str(model_name or "")
         try:
             provider_type = provider.get_provider_type().value
         except Exception:
@@ -537,17 +566,25 @@ def wrap_provider_for_usage_logging(provider: Any) -> Any:
         except Exception as exc:
             try:
                 latency_ms = int((time.perf_counter() - started) * 1000)
+                retry_count = _safe_nonneg_int(getattr(exc, "_pal_retry_count", 0)) or 0
+                raw_stream_flag = getattr(exc, "_pal_internal_stream", None)
+                internal_stream = raw_stream_flag if isinstance(raw_stream_flag, bool) else None
                 rec = _build_base_record(
                     ctx=ctx,
                     provider_type=provider_type,
                     provider_label=provider_label,
-                    model_requested=str(model_name or ""),
+                    model_requested=effective_requested_model,
                     fallback_prompt=prompt,
                 )
                 rec.update(
                     {
+                        "model_used": str(model_name or ""),
                         "reasoning_effort": str(kwargs.get("thinking_mode") or ""),
                         "latency_ms": latency_ms,
+                        "retry_count": retry_count,
+                        "internal_stream": internal_stream,
+                        "fallback_from": fallback_from,
+                        "fallback_reason": fallback_reason,
                         "status": "error",
                         "usage_source": "unknown",
                         "error": _classify_error(exc),
@@ -555,7 +592,8 @@ def wrap_provider_for_usage_logging(provider: Any) -> Any:
                 )
                 append_usage_record(rec)
                 if isinstance(ctx.get("record_ids"), list):
-                    ctx["record_ids"].append(rec["id"])
+                    with _WRITE_LOCK:
+                        ctx["record_ids"].append(rec["id"])
             except Exception as tel_exc:
                 logger.debug("Error telemetry logging failed: %s", tel_exc)
             raise
@@ -568,19 +606,24 @@ def wrap_provider_for_usage_logging(provider: Any) -> Any:
             )
             status, status_detail = _detect_blocked_status(response)
             meta = getattr(response, "metadata", None)
-            meta_model = meta.get("model") if isinstance(meta, dict) else None
-            meta_effort = (
-                (meta.get("reasoning_effort") or meta.get("thinking_mode"))
-                if isinstance(meta, dict)
-                else None
-            )
+            meta_dict = meta if isinstance(meta, dict) else {}
+            meta_model = meta_dict.get("model")
+            meta_effort = meta_dict.get("reasoning_effort") or meta_dict.get("thinking_mode")
             model_used = str(meta_model or getattr(response, "model_name", "") or model_name or "")
+            ttft_ms = _safe_nonneg_int(meta_dict.get("ttft_ms"))
+            reasoning_chars = _safe_nonneg_int(meta_dict.get("reasoning_chars")) or 0
+            retry_count = _safe_nonneg_int(meta_dict.get("retry_count")) or 0
+            raw_stream_flag = meta_dict.get("internal_stream")
+            internal_stream = raw_stream_flag if isinstance(raw_stream_flag, bool) else None
+            meta_fb_from = str(meta_dict.get("fallback_from") or fallback_from or "").strip()
+            meta_fb_reason = _redact_secrets(str(meta_dict.get("fallback_reason") or fallback_reason or ""))[:140]
+            final_requested = meta_fb_from or effective_requested_model
 
             rec = _build_base_record(
                 ctx=ctx,
                 provider_type=provider_type,
                 provider_label=provider_label,
-                model_requested=str(model_name or ""),
+                model_requested=final_requested,
                 fallback_prompt=prompt,
             )
             rec.update(
@@ -594,13 +637,20 @@ def wrap_provider_for_usage_logging(provider: Any) -> Any:
                     "total_tokens": tot_tok,
                     "usage_source": usage_source,
                     "latency_ms": latency_ms,
+                    "ttft_ms": ttft_ms,
+                    "reasoning_chars": reasoning_chars,
+                    "retry_count": retry_count,
+                    "internal_stream": internal_stream,
+                    "fallback_from": meta_fb_from,
+                    "fallback_reason": meta_fb_reason,
                     "status": status,
                     "error": status_detail,
                 }
             )
             append_usage_record(rec)
             if isinstance(ctx.get("record_ids"), list):
-                ctx["record_ids"].append(rec["id"])
+                with _WRITE_LOCK:
+                    ctx["record_ids"].append(rec["id"])
         except Exception as tel_exc:
             logger.debug("Post-call telemetry logging failed (response unaffected): %s", tel_exc)
 

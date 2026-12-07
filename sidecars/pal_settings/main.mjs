@@ -8,6 +8,7 @@ import {
   MODEL_CATALOGS,
   fetchOpenAICompatibleModels,
   normalizeUrlForCompare,
+  probeOpenAICompatibleModel,
   readEnvConfig,
   readEnvConfigPublic,
   readModelCatalog,
@@ -72,6 +73,45 @@ function isAllowedLoopbackOrigin(originHeader, expectedPort) {
   } catch {
     return false;
   }
+}
+
+function resolveProviderEndpointAndKey(provider, data, env) {
+  const explicitKey = typeof data?.apiKey === 'string' ? data.apiKey.trim() : '';
+  let baseUrl = '';
+  let apiKey = '';
+
+  if (provider === 'custom') {
+    const reqUrl = typeof data?.baseUrl === 'string' ? data.baseUrl.trim() : '';
+    baseUrl = reqUrl || String(env.CUSTOM_API_URL || '').trim();
+    // SECURITY: Only reuse saved CUSTOM_API_KEY when destination matches saved CUSTOM_API_URL!
+    const sameSavedEndpoint =
+      Boolean(env.CUSTOM_API_URL) &&
+      normalizeUrlForCompare(baseUrl) !== '' &&
+      normalizeUrlForCompare(baseUrl) === normalizeUrlForCompare(env.CUSTOM_API_URL);
+    if (explicitKey) {
+      apiKey = explicitKey;
+    } else if (sameSavedEndpoint) {
+      apiKey = String(env.CUSTOM_API_KEY || '').trim();
+    } else {
+      apiKey = '';
+    }
+  } else if (provider === 'openrouter') {
+    baseUrl = 'https://openrouter.ai/api/v1';
+    apiKey = explicitKey || String(env.OPENROUTER_API_KEY || '').trim();
+  } else if (provider === 'openai') {
+    baseUrl = 'https://api.openai.com/v1';
+    apiKey = explicitKey || String(env.OPENAI_API_KEY || '').trim();
+  } else if (provider === 'xai') {
+    baseUrl = 'https://api.x.ai/v1';
+    apiKey = explicitKey || String(env.XAI_API_KEY || '').trim();
+  } else {
+    return { error: `不支持该提供商接口操作: ${provider}`, status: 400 };
+  }
+
+  if (!baseUrl) {
+    return { error: '请先填写接口地址 (Base URL)', status: 400 };
+  }
+  return { baseUrl, apiKey };
 }
 
 async function dispatchApi(route, method, data) {
@@ -150,42 +190,24 @@ async function dispatchApi(route, method, data) {
     if (route === '/api/fetch-models' && method === 'POST') {
       const provider = String(data?.provider || 'custom');
       const { env } = readEnvConfig(SERVER_DIR);
-      const explicitKey = typeof data?.apiKey === 'string' ? data.apiKey.trim() : '';
-      let baseUrl = '';
-      let apiKey = '';
-
-      if (provider === 'custom') {
-        const reqUrl = typeof data?.baseUrl === 'string' ? data.baseUrl.trim() : '';
-        baseUrl = reqUrl || String(env.CUSTOM_API_URL || '').trim();
-        // SECURITY: Only reuse saved CUSTOM_API_KEY when destination matches saved CUSTOM_API_URL!
-        const sameSavedEndpoint =
-          Boolean(env.CUSTOM_API_URL) &&
-          normalizeUrlForCompare(baseUrl) !== '' &&
-          normalizeUrlForCompare(baseUrl) === normalizeUrlForCompare(env.CUSTOM_API_URL);
-        if (explicitKey) {
-          apiKey = explicitKey;
-        } else if (sameSavedEndpoint) {
-          apiKey = String(env.CUSTOM_API_KEY || '').trim();
-        } else {
-          apiKey = '';
-        }
-      } else if (provider === 'openrouter') {
-        baseUrl = 'https://openrouter.ai/api/v1';
-        apiKey = explicitKey || String(env.OPENROUTER_API_KEY || '').trim();
-      } else if (provider === 'openai') {
-        baseUrl = 'https://api.openai.com/v1';
-        apiKey = explicitKey || String(env.OPENAI_API_KEY || '').trim();
-      } else if (provider === 'xai') {
-        baseUrl = 'https://api.x.ai/v1';
-        apiKey = explicitKey || String(env.XAI_API_KEY || '').trim();
-      } else {
-        return jsonPayload({ ok: false, error: `不支持拉取该提供商模型列表: ${provider}` }, 400);
+      const resolved = resolveProviderEndpointAndKey(provider, data, env);
+      if (resolved.error) {
+        return jsonPayload({ ok: false, error: resolved.error }, resolved.status || 400);
       }
+      const result = await fetchOpenAICompatibleModels(resolved.baseUrl, resolved.apiKey);
+      return jsonPayload(result, result.httpStatus || (result.ok ? 200 : 502));
+    }
 
-      if (!baseUrl) {
-        return jsonPayload({ ok: false, error: '请先填写接口地址 (Base URL)' }, 400);
+    if (route === '/api/probe-model' && method === 'POST') {
+      const provider = String(data?.provider || 'custom');
+      const { env } = readEnvConfig(SERVER_DIR);
+      const resolved = resolveProviderEndpointAndKey(provider, data, env);
+      if (resolved.error) {
+        return jsonPayload({ ok: false, error: resolved.error }, resolved.status || 400);
       }
-      const result = await fetchOpenAICompatibleModels(baseUrl, apiKey);
+      const model = typeof data?.model === 'string' ? data.model.trim() : '';
+      const effort = typeof data?.reasoningEffort === 'string' ? data.reasoningEffort.trim() : 'xhigh';
+      const result = await probeOpenAICompatibleModel(resolved.baseUrl, resolved.apiKey, model, effort);
       return jsonPayload(result, result.httpStatus || (result.ok ? 200 : 502));
     }
 
@@ -282,6 +304,7 @@ async function startSidecar() {
   registerApi('/api/models', 'GET');
   registerApi('/api/models', 'POST');
   registerApi('/api/fetch-models', 'POST');
+  registerApi('/api/probe-model', 'POST');
   registerApi('/api/usage', 'GET');
   registerApi('/api/usage/export', 'GET');
   registerApi('/api/usage/clear', 'POST');

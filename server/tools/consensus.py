@@ -15,6 +15,7 @@ Key features:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,7 @@ from config import TEMPERATURE_ANALYTICAL
 from systemprompts import CONSENSUS_PROMPT
 from tools.shared.base_models import ConsolidatedFindings, WorkflowRequest
 from utils.conversation_memory import MAX_CONVERSATION_TURNS, create_thread, get_thread
+from utils.execution_helpers import generate_content_async, get_consensus_concurrency
 
 from .workflow.base import WorkflowTool
 
@@ -454,12 +456,76 @@ of the evidence, even when it strongly points in one direction.""",
                 self.consolidated_findings = ConsolidatedFindings()
 
             # Store the original proposal from step 1 - this is what all models should see
-            self.store_initial_issue(request.step)
-            self.initial_request = request.step
-            self.models_to_consult = request.models or []
+            proposal_text = request.step
+            models_to_consult = list(request.models or [])
+            self.store_initial_issue(proposal_text)
+            self.initial_request = proposal_text
+            self.models_to_consult = models_to_consult
             self.accumulated_responses = []
             # Set total steps: len(models) (each step includes consultation + response)
-            request.total_steps = len(self.models_to_consult)
+            request.total_steps = len(models_to_consult)
+
+            # Controlled parallel consultation when PAL_CONSENSUS_CONCURRENCY > 1
+            concurrency = get_consensus_concurrency()
+            if len(models_to_consult) > 1 and concurrency > 1:
+                step_data = self.prepare_step_data(request)
+                self.work_history.append(step_data)
+                self._update_consolidated_findings(step_data)
+
+                sem = asyncio.Semaphore(concurrency)
+
+                async def _consult_bounded(mc: dict) -> dict:
+                    async with sem:
+                        return await self._consult_model(mc, request, original_proposal=proposal_text)
+
+                all_responses = list(await asyncio.gather(*(_consult_bounded(mc) for mc in models_to_consult)))
+                self.accumulated_responses = all_responses
+
+                response_data = {
+                    "status": "consensus_workflow_complete",
+                    "consensus_complete": True,
+                    "parallel_execution": True,
+                    "concurrency_limit": concurrency,
+                    "step_number": len(models_to_consult),
+                    "total_steps": len(models_to_consult),
+                    "model_consulted": all_responses[-1]["model"],
+                    "model_stance": all_responses[-1].get("stance", "neutral"),
+                    "model_response": all_responses[-1],
+                    "model_responses": all_responses,
+                    "current_model_index": len(models_to_consult),
+                    "next_step_required": False,
+                    "agent_analysis": {
+                        "initial_analysis": request.step,
+                        "findings": request.findings,
+                    },
+                    "complete_consensus": {
+                        "initial_prompt": proposal_text,
+                        "models_consulted": [
+                            f"{m['model']}:{m.get('stance', 'neutral')}" for m in all_responses
+                        ],
+                        "total_responses": len(all_responses),
+                        "consensus_confidence": "high",
+                    },
+                    "next_steps": (
+                        "CONSENSUS GATHERING IS COMPLETE. Synthesize all perspectives and present:\n"
+                        "1. Key points of AGREEMENT across models\n"
+                        "2. Key points of DISAGREEMENT and why they differ\n"
+                        "3. Your final consolidated recommendation\n"
+                        "4. Specific, actionable next steps for implementation\n"
+                        "5. Critical risks or concerns that must be addressed"
+                    ),
+                }
+
+                response_data = self.customize_workflow_response(response_data, request)
+                self._add_workflow_metadata(response_data, arguments)
+
+                if continuation_id:
+                    self.store_conversation_turn(continuation_id, response_data, request)
+                    continuation_offer = self._build_continuation_offer(continuation_id)
+                    if continuation_offer:
+                        response_data["continuation_offer"] = continuation_offer
+
+                return [TextContent(type="text", text=json.dumps(response_data, indent=2, ensure_ascii=False))]
 
         # For all steps (1 through total_steps), consult the corresponding model
         if request.step_number <= request.total_steps:
@@ -472,11 +538,22 @@ of the evidence, even when it strongly points in one direction.""",
                 self.work_history.append(step_data)
                 self._update_consolidated_findings(step_data)
 
-                # Consult the model for this step
-                model_response = await self._consult_model(self.models_to_consult[model_idx], request)
-
-                # Add to accumulated responses
-                self.accumulated_responses.append(model_response)
+                # Reuse cached response if already gathered during parallel step 1
+                target_cfg = self.models_to_consult[model_idx]
+                if (
+                    model_idx < len(self.accumulated_responses)
+                    and self.accumulated_responses[model_idx].get("model") == target_cfg.get("model")
+                ):
+                    model_response = self.accumulated_responses[model_idx]
+                else:
+                    # Consult the model for this step
+                    model_response = await self._consult_model(
+                        target_cfg,
+                        request,
+                        original_proposal=self.original_proposal if self.original_proposal else self.initial_prompt,
+                    )
+                    # Add to accumulated responses
+                    self.accumulated_responses.append(model_response)
 
                 # Include the model response in the step data
                 response_data = {
@@ -570,7 +647,7 @@ of the evidence, even when it strongly points in one direction.""",
         except Exception:
             return None
 
-    async def _consult_model(self, model_config: dict, request) -> dict:
+    async def _consult_model(self, model_config: dict, request, original_proposal: str | None = None) -> dict:
         """Consult a single model and return its response."""
         try:
             # Import and create ModelContext once at the beginning
@@ -588,7 +665,7 @@ of the evidence, even when it strongly points in one direction.""",
             # original prompt + files, not conversation history or other model responses
             # CRITICAL: Use the original proposal from step 1, NOT what's in request.step for steps 2+!
             # Steps 2+ contain summaries/notes that must NEVER be sent to other models
-            prompt = self.original_proposal if self.original_proposal else self.initial_prompt
+            prompt = original_proposal or (self.original_proposal if self.original_proposal else self.initial_prompt)
             if request.relevant_files:
                 file_content, _ = self._prepare_file_content_for_prompt(
                     request.relevant_files,
@@ -613,9 +690,10 @@ of the evidence, even when it strongly points in one direction.""",
             for warning in temp_warnings:
                 logger.warning(warning)
 
-            # Call the model with validated temperature and optional thinking_mode
+            # Call the model off the event loop with validated temperature, thinking_mode, and optional fallback
             explicit_thinking = getattr(request, "thinking_mode", None)
-            response = provider.generate_content(
+            response = await generate_content_async(
+                provider,
                 prompt=prompt,
                 model_name=model_name,
                 system_prompt=system_prompt,
@@ -625,15 +703,23 @@ of the evidence, even when it strongly points in one direction.""",
                 images=request.images if request.images else None,
             )
 
+            resp_meta = response.metadata if isinstance(getattr(response, "metadata", None), dict) else {}
+            model_used = str(resp_meta.get("model") or getattr(response, "model_name", "") or model_name)
+            result_meta: dict[str, Any] = {
+                "provider": provider.get_provider_type().value,
+                "model_name": model_used,
+            }
+            if resp_meta.get("fallback_from"):
+                result_meta["fallback_from"] = resp_meta["fallback_from"]
+                result_meta["fallback_reason"] = resp_meta.get("fallback_reason", "")
+
             return {
                 "model": model_name,
+                "model_used": model_used,
                 "stance": stance,
                 "status": "success",
                 "verdict": response.content,
-                "metadata": {
-                    "provider": provider.get_provider_type().value,
-                    "model_name": model_name,
-                },
+                "metadata": result_meta,
             }
 
         except Exception as e:
@@ -729,7 +815,9 @@ of the evidence, even when it strongly points in one direction.""",
             response_data["accumulated_responses"] = self.accumulated_responses
 
         # Add consensus-specific fields
-        if request.step_number == 1:
+        if response_data.get("consensus_complete"):
+            response_data["consensus_workflow_status"] = "ready_for_synthesis"
+        elif request.step_number == 1:
             response_data["consensus_workflow_status"] = "initial_analysis_complete"
         elif request.step_number < request.total_steps - 1:
             response_data["consensus_workflow_status"] = "consulting_models"
@@ -757,7 +845,7 @@ of the evidence, even when it strongly points in one direction.""",
         # Always preserve tool_name
         metadata["tool_name"] = self.get_name()
 
-        if request.step_number == request.total_steps:
+        if response_data.get("consensus_complete") or request.step_number == request.total_steps:
             # Final step - show comprehensive consensus metadata
             models_consulted = []
             if self.models_to_consult:

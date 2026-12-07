@@ -196,6 +196,8 @@
               </div>
             </div>
 
+            <div id="usage-error-breakdown" class="error-breakdown-bar hidden"></div>
+
             <div id="usage-flat-wrap">
               <div class="table-wrap">
                 <table class="usage-table">
@@ -207,7 +209,7 @@
                       <th>模型 / 通道</th>
                       <th class="num">Token (总 / 明细)</th>
                       <th class="num">费用</th>
-                      <th class="num">耗时</th>
+                      <th class="num">耗时 / 首字</th>
                       <th>状态</th>
                     </tr>
                   </thead>
@@ -277,6 +279,26 @@
           <div class="row-actions">
             <button type="button" id="btn-test-custom" class="btn btn-secondary">测试连接并拉取模型</button>
             <span id="custom-test-result" class="inline-result"></span>
+          </div>
+
+          <div class="probe-box">
+            <div class="probe-head">
+              <strong>一键推理兼容探针</strong>
+              <span class="hint">发送极简 <code>max_tokens=16</code> 探测请求，验证真实连通、TTFT、SSE 流式、<code>include_usage</code> 与 <code>reasoning_effort</code> 支持度</span>
+            </div>
+            <div class="probe-controls">
+              <input type="text" id="probe-model-name" list="model-suggestions" placeholder="输入模型 ID（如 gpt-5.2）" />
+              <select id="probe-reasoning-effort" aria-label="探测思考强度">
+                <option value="xhigh">reasoning_effort = xhigh</option>
+                <option value="high">reasoning_effort = high</option>
+                <option value="medium">reasoning_effort = medium</option>
+                <option value="low">reasoning_effort = low</option>
+                <option value="max">reasoning_effort = max</option>
+                <option value="">不发送 reasoning_effort</option>
+              </select>
+              <button type="button" id="btn-probe-custom" class="btn btn-secondary">探测模型兼容</button>
+            </div>
+            <div id="custom-probe-result" class="probe-result hidden"></div>
           </div>
         </div>
 
@@ -603,6 +625,14 @@
                 <option value="low">low</option>
                 <option value="minimal">minimal</option>
               </select>
+            </label>
+            <label class="field">
+              <span>备用自动降级模型 (<code>PAL_FALLBACK_MODEL</code>，可选)</span>
+              <input type="text" id="env-PAL_FALLBACK_MODEL" list="model-suggestions" placeholder="留空禁用；主模型 503 / 超时耗尽重试后自动切换" />
+            </label>
+            <label class="field">
+              <span>Consensus 并发上限 (<code>PAL_CONSENSUS_CONCURRENCY</code>，1–5)</span>
+              <input type="number" id="env-PAL_CONSENSUS_CONCURRENCY" min="1" max="5" step="1" placeholder="默认 2（设为 1 恢复逐步串行）" />
             </label>
             <label class="field">
               <span>日志级别 (<code>LOG_LEVEL</code>)</span>
