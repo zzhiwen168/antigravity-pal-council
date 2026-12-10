@@ -47,6 +47,11 @@ class ClaudeJSONParser(BaseParser):
         if events is not None:
             metadata["raw_events"] = events
             metadata["raw"] = loaded
+            cmds, files = self._extract_audit_from_events(events)
+            if cmds:
+                metadata["commands_executed"] = cmds
+            if files:
+                metadata["files_changed"] = files
 
         result = payload.get("result")
         content: str = ""
@@ -98,7 +103,11 @@ class ClaudeJSONParser(BaseParser):
 
         usage = payload.get("usage")
         if isinstance(usage, dict):
-            metadata["usage"] = usage
+            normalized_usage = dict(usage)
+            cached = usage.get("cache_read_input_tokens")
+            if cached is not None and "cached_tokens" not in normalized_usage:
+                normalized_usage["cached_tokens"] = cached
+            metadata["usage"] = normalized_usage
 
         model_usage = payload.get("modelUsage")
         if isinstance(model_usage, dict) and model_usage:
@@ -135,3 +144,23 @@ class ClaudeJSONParser(BaseParser):
                 return error_message.strip()
 
         return None
+
+    @staticmethod
+    def _extract_audit_from_events(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        cmds: list[dict[str, Any]] = []
+        files: list[dict[str, str]] = []
+        for ev in events:
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content_blocks = msg.get("content") if isinstance(msg.get("content"), list) else []
+            for block in content_blocks:
+                if not isinstance(block, dict) or block.get("type") != "tool_use":
+                    continue
+                name = str(block.get("name") or "")
+                inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if name == "Bash" and isinstance(inp.get("command"), str):
+                    cmds.append({"command": inp["command"], "exit_code": None, "status": "invoked"})
+                elif name in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
+                    fp = inp.get("file_path") or inp.get("notebook_path") or inp.get("path")
+                    if isinstance(fp, str) and fp.strip():
+                        files.append({"path": fp.strip(), "kind": "write" if name == "Write" else "update"})
+        return cmds, files

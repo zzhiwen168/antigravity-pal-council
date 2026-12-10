@@ -12,8 +12,11 @@
 - **`consensus`**：召集多个外部模型按正方 / 反方 / 中立立场展开共识辩论与交叉评审；支持由 `PAL_CONSENSUS_CONCURRENCY`（默认 `2`，范围 `1–5`）控制的受控并行查询，设为 `1` 可恢复经典逐步串行模式。
 - **`codereview` / `precommit`**：让外部模型独立审查关键代码、安全边界与提交前变更。
 - **`thinkdeep` / `debug` / `planner` / `challenge`**：跨模型深度推理、根因排查、分步规划与反方压力测试。
-- **`chat` / `clink` / `apilookup` / `listmodels`**：单模型对话、外部 AI CLI 接入与模型能力查询，支持跨工具 `continuation_id` 上下文延续。
-- **非阻塞执行与上下文隔离**：所有外部模型同步 SDK 调用均通过 `contextvars.copy_context()` + `asyncio.to_thread()` 移出 MCP 主事件循环，并发调用互不阻塞且遥测归属 100% 精准隔离。
+- **`chat` / `clink` / `apilookup` / `listmodels`**：单模型对话、本地 AI CLI 沙箱桥接与模型能力查询，支持跨工具 `continuation_id` 上下文延续。
+- **API + CLI 混合智能路由（`clink` 加固版）**：
+  - 按任务复杂度自动分流（默认 `PAL_REVIEW_ROUTING_MODE=auto`，首选 `PAL_PREFERRED_CLI=codex`）：常规单模块审查与多模型 `consensus` 走直连 API（快、省 Token）；跨多模块重构与全库调用链深挖自动切换 `clink` 本地 CLI（支持 `working_directory`、`sandbox_mode=read-only|workspace-write`、`model` 与 `reasoning_effort`）。
+  - **独立安全审计链（`audit_trail`）**：`clink` 彻底移除危险的 `--dangerously-bypass-approvals-and-sandbox` / `--yolo` 默认参数；执行前后独立对比 `git status --porcelain=v1 -uall` 并在元数据裁剪前持久化提取命令清单、高危命令标记与观测文件变更列表，由 Antigravity 逐项安全审核；Windows/POSIX 超时或取消时自动查杀整棵子进程树，失败的写调用绝不静默重试到其他通道。
+- **非阻塞执行与上下文隔离**：所有外部模型同步 SDK 调用均通过 `contextvars.copy_context()` + `asyncio.to_thread()` 移出 MCP 主事件循环，并发调用互不阻塞且遥测归属 100% 精准隔离；新开无 `continuation_id` 的工作流线程严格重置历史状态，杜绝跨会话上下文串扰。
 - **可选备用模型自动降级（`PAL_FALLBACK_MODEL`）**：默认留空不擅自切换；当你在面板配置备用模型后，主模型在瞬态 503 / 502 / 504 / 524 / 超时耗尽抖动重试后自动切换备用模型，并在调用流水与看板中明确记录 `model_requested` vs 实际 `model_used` 及降级原因。
 
 ### 2. 按需触发的工程协作双审工作流（`skills/pal-dev-workflow`）
@@ -32,7 +35,7 @@
   - 可视化配置自定义 OpenAI 兼容网关（中转站 / CLIProxyAPI / Ollama / LM Studio / vLLM）、OpenRouter、OpenAI、Google Gemini、xAI、Azure OpenAI、DIAL。
   - **一键兼容探针（`POST /api/probe-model`）**：发送极简 `max_tokens=16` 真实探测请求，直观报告连通状态、TTFT、SSE 流式支持、`stream_options.include_usage`、`reasoning_effort` 接受/降级情况以及 `reasoning_tokens` / `cached_tokens` 上报情况。
 - **3. 模型目录管理**：覆盖全部 7 个模型目录，支持一键拉取 `/models`、乐观版本防覆盖（`409`），原生兼容带冒号的模型 ID（如 `qwen3:32b`）。
-- **4. 常规、隐私与工具开关**：配置默认模型、回复语言、全局与 ThinkDeep 思考强度、思考策略（`floor` / `lock` / `override`）、内部 SSE 流式聚合、备用降级模型、`consensus` 并发上限、提示词隐私开关及按需启停 MCP 工具。
+- **4. 常规、隐私与工具开关**：配置默认模型、回复语言、全局与 ThinkDeep 思考强度、思考策略（`floor` / `lock` / `override`）、内部 SSE 流式聚合、备用降级模型、`consensus` 并发上限、**本机 CLI 状态自动检测与 API+CLI 混合路由/沙箱策略**、提示词隐私开关及按需启停 MCP 工具。
 
 ### 4. 完整 GPT / Codex / CLIProxyAPI 思考强度档位与 SSE 防 524 超时
 - 全工具统一支持 6 档：`minimal` / `low` / `medium` / `high` / `xhigh` / `max`，默认 `xhigh`，默认策略 `REASONING_EFFORT_POLICY=floor`（防止调用方意外降档到 `low`/`medium`，同时允许向上升档至 `max`）。

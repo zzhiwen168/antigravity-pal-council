@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { atomicWriteFileStrict, withFileLockSync } from './file-lock.mjs';
+
+const execFileAsync = promisify(execFile);
 
 export const ENV_KEYS = [
   'PAL_MCP_FORCE_ENV_OVERRIDE',
@@ -33,6 +37,12 @@ export const ENV_KEYS = [
   'PAL_OPENAI_INTERNAL_STREAMING',
   'PAL_FALLBACK_MODEL',
   'PAL_CONSENSUS_CONCURRENCY',
+  'PAL_REVIEW_ROUTING_MODE',
+  'PAL_PREFERRED_CLI',
+  'PAL_CLI_DEFAULT_SANDBOX',
+  'PAL_CLI_ALLOW_WRITE',
+  'PAL_CLI_DEFAULT_MODEL',
+  'PAL_CLI_ALLOWED_ROOTS',
   'DISABLED_TOOLS',
   'LOG_LEVEL',
   'PAL_LOG_PROMPT_PREVIEW',
@@ -166,6 +176,10 @@ export function readEnvConfig(serverDir) {
   if (!env.REASONING_EFFORT_POLICY) env.REASONING_EFFORT_POLICY = 'floor';
   if (!env.PAL_OPENAI_INTERNAL_STREAMING) env.PAL_OPENAI_INTERNAL_STREAMING = 'true';
   if (!env.PAL_CONSENSUS_CONCURRENCY) env.PAL_CONSENSUS_CONCURRENCY = '2';
+  if (!env.PAL_REVIEW_ROUTING_MODE) env.PAL_REVIEW_ROUTING_MODE = 'auto';
+  if (!env.PAL_PREFERRED_CLI) env.PAL_PREFERRED_CLI = 'codex';
+  if (!env.PAL_CLI_DEFAULT_SANDBOX) env.PAL_CLI_DEFAULT_SANDBOX = 'read-only';
+  if (!env.PAL_CLI_ALLOW_WRITE) env.PAL_CLI_ALLOW_WRITE = 'true';
   if (!env.LOG_LEVEL) env.LOG_LEVEL = 'INFO';
   if (!env.PAL_LOG_PROMPT_PREVIEW) env.PAL_LOG_PROMPT_PREVIEW = 'false';
   return { envPath, env, revision: computeRevision(raw), rawParsed: parsed };
@@ -960,4 +974,97 @@ export async function probeOpenAICompatibleModel(rawBaseUrl, apiKey, modelName, 
   } finally {
     clearTimeout(timer);
   }
+}
+
+const LOCAL_CLI_SPECS = [
+  { id: 'codex', name: 'Codex CLI (GPT)', command: 'codex', enforcementKind: 'os_sandbox' },
+  { id: 'claude', name: 'Claude Code CLI', command: 'claude', enforcementKind: 'tool_permission' },
+  { id: 'gemini', name: 'Gemini CLI', command: 'gemini', enforcementKind: 'unverified' },
+];
+
+let cliStatusCache = { checkedAt: 0, data: null };
+const CLI_STATUS_CACHE_TTL_MS = 30_000;
+
+async function findExecutablePath(cmd) {
+  const isWin = process.platform === 'win32';
+  try {
+    const { stdout } = await execFileAsync(isWin ? 'where.exe' : 'which', [cmd], {
+      timeout: 2500,
+      windowsHide: true,
+    });
+    const candidates = String(stdout || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (candidates.length === 0) return '';
+    if (isWin) {
+      const preferred =
+        candidates.find((c) => /\.(exe|com)$/i.test(c)) ||
+        candidates.find((c) => /\.(cmd|bat)$/i.test(c)) ||
+        candidates.find((c) => /\.ps1$/i.test(c)) ||
+        candidates[0];
+      return preferred;
+    }
+    return candidates[0];
+  } catch {
+    return '';
+  }
+}
+
+async function readCliVersion(binPath) {
+  if (!binPath) return '';
+  try {
+    const isWin = process.platform === 'win32';
+    let file = binPath;
+    let args = ['--version'];
+    if (isWin && /\.ps1$/i.test(binPath)) {
+      file = 'powershell.exe';
+      args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', binPath, '--version'];
+    } else if (isWin && /\.(cmd|bat)$/i.test(binPath)) {
+      // Avoid cmd.exe shell parsing pitfalls by preferring sibling .ps1 when present or running cmd safely
+      const siblingPs1 = binPath.replace(/\.(cmd|bat)$/i, '.ps1');
+      if (existsSync(siblingPs1)) {
+        file = 'powershell.exe';
+        args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', siblingPs1, '--version'];
+      }
+    }
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      timeout: 6000,
+      windowsHide: true,
+    });
+    const firstLine = `${stdout || ''}\n${stderr || ''}`
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
+    return (firstLine || '').slice(0, 64);
+  } catch {
+    return '';
+  }
+}
+
+export async function detectLocalClis(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cliStatusCache.data && now - cliStatusCache.checkedAt < CLI_STATUS_CACHE_TTL_MS) {
+    return cliStatusCache.data;
+  }
+
+  const clis = await Promise.all(
+    LOCAL_CLI_SPECS.map(async (spec) => {
+      const binPath = await findExecutablePath(spec.command);
+      const installed = Boolean(binPath);
+      const version = installed ? await readCliVersion(binPath) : '';
+      return {
+        id: spec.id,
+        name: spec.name,
+        installed,
+        path: binPath,
+        version,
+        enforcementKind: spec.enforcementKind,
+      };
+    })
+  );
+
+  const data = { ok: true, checkedAt: Date.now(), clis };
+  cliStatusCache = { checkedAt: data.checkedAt, data };
+  return data;
 }

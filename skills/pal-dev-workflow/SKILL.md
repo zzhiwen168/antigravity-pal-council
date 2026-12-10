@@ -3,17 +3,21 @@ name: pal-dev-workflow
 description: >-
   On-demand architecture-first collaborative engineering workflow pairing Antigravity (main architect,
   executor, and release gatekeeper) with external reasoning models via PAL MCP Server (`codereview`,
-  `consensus`, `thinkdeep`, `chat`) and fresh read-only Gemini subagents. Activate ONLY when the user
-  explicitly requests this workflow (e.g., "走 PAL 协作流程", "PAL 双审", "交叉审查", "按发布门禁走",
-  "严格开发闭环", "定向复审", or "PAL dev workflow"). Do NOT auto-activate on ordinary coding requests.
+  `consensus`, `thinkdeep`, `chat`), local agentic CLIs via `clink` (default `codex`, with
+  `read-only` / `workspace-write` sandbox + host audit), and fresh read-only Gemini subagents.
+  Activate ONLY when the user explicitly requests this workflow (e.g., "走 PAL 协作流程",
+  "PAL 双审", "交叉审查", "按发布门禁走", "严格开发闭环", "定向复审", or "PAL dev workflow").
+  Do NOT auto-activate on ordinary coding requests.
 ---
 
 # PAL Multi-Model Collaborative Development Workflow (On-Demand)
 
 Structured, cross-platform engineering loop combining **Antigravity** (main architect, implementer,
-evidence verifier, and pragmatic release gatekeeper), a **fresh read-only Gemini subagent**
-(contract & scope reviewer), and **external high-reasoning models via `pal-mcp`** (independent
-correctness/security reviewer and architecture council — zero local Codex CLI dependency).
+evidence verifier, CLI safety auditor, and pragmatic release gatekeeper), a **fresh read-only Gemini
+subagent** (contract & scope reviewer), and **external high-reasoning models via `pal-mcp`** using
+**complexity-based hybrid routing** between direct PAL HTTP APIs (fast, low-token, multi-model
+`consensus`) and sandboxed local CLIs via `clink` (default `codex`, full-repo autonomous search/edits
+with structured `audit_trail`).
 
 ---
 
@@ -38,17 +42,31 @@ correctness/security reviewer and architecture council — zero local Codex CLI 
 
 ---
 
-## Risk Tiers & Reasoning Effort
+## Risk Tiers, Complexity Routing (API vs CLI) & Reasoning Effort
 
-| Tier | Scope | Reasoning Depth (`thinking_mode`) | Review Pattern |
-| :--- | :--- | :--- | :--- |
-| **Tier 0** | 1–2 line typo, comment, constant, copy fix (zero behavioral impact) | N/A | Direct edit by Antigravity; skip workflow |
-| **Tier 1** | Routine feature, single-module bug fix, standard refactor | Omit `thinking_mode` (uses configured default **`xhigh`**) | Parallel Dual-Review (Fresh Gemini Subagent + Fresh PAL external model); single PAL review if user opts out |
-| **Tier 2** | Core business paths, concurrency/locking, auth/security, payments, data migrations, multi-module refactor | Omit `thinking_mode` (`xhigh`) or explicitly `"max"` on user request; optional `consensus` during Phase 1 | Mandatory Architecture Gate + Parallel Dual-Review (optional 2nd external model via `consensus`) |
+Automatically choose between **direct PAL HTTP API** and **local CLI (`clink`, default `codex`)**
+according to task complexity (and respect the user's `PAL_REVIEW_ROUTING_MODE` setting in PAL Council
+Sidecar: `auto` / `api_only` / `cli_preferred`):
 
-> **Reasoning Effort Rule**: Never downgrade `thinking_mode` to `low` or `medium` unless the user
-> explicitly asks for faster/lighter reasoning. Omit `thinking_mode` so the user's configured default
-> (`xhigh` with `floor` protection) applies automatically.
+| Tier | Scope | Default Execution Channel (`auto`) | Reasoning Depth | Review / Audit Pattern |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 0** | 1–2 line typo, comment, constant, copy fix (zero behavioral impact) | Antigravity direct | N/A | Skip workflow |
+| **Tier 1** | Single-module feature/fix, clear diff, or **Targeted Fix Verify (Round 1–2)** | **PAL Direct API** (`codereview` / `chat`) — fast, low-token, single round-trip | Omit `thinking_mode` (`xhigh`) | Parallel Dual-Review (Fresh Gemini `research` Subagent + Fresh PAL API model) |
+| **Tier 2A** | Architecture trade-offs, multi-option design decisions, tech selection | **PAL Direct API `consensus`** — parallel multi-model debate (2+ models) | Omit `thinking_mode` (`xhigh`) | Mandatory Architecture Gate + Multi-model `consensus` |
+| **Tier 2B** | Cross-module refactor, public contract/schema change, implicit caller impact, deep repo-wide root-cause audit, or delegated multi-file edits | **`clink(cli_name="codex")`** with explicit `working_directory` & `sandbox_mode` (`read-only` for audit; `workspace-write` when delegating edits) | Omit `reasoning_effort` (`xhigh`) or `"max"` | Autonomous repo-wide CLI inspection/edits + **Mandatory Antigravity Post-CLI Safety Audit**; read-only failure falls back to PAL API + Gemini `research` |
+
+### Hybrid Routing & Fail-Safe Rules
+- **Respect `PAL_REVIEW_ROUTING_MODE`**: `api_only` disables CLI routing; `cli_preferred` prefers `clink` (`PAL_PREFERRED_CLI`, default `codex`) for Tier 1+ reviews; `auto` uses the table above.
+- **Read-only CLI Fallback**: When `sandbox_mode="read-only"` fails (CLI not installed, auth issue, or timeout), seamlessly fall back to **PAL Direct API (`codereview` / `chat`) + Fresh Gemini `research` subagent** so delivery is never blocked.
+- **NEVER Blindly Retry a Failed Write Call**: When `sandbox_mode="workspace-write"` exits non-zero or times out, **DO NOT** automatically retry on another CLI or API (partial disk mutations may already exist!). First inspect `audit_trail.files_changed_observed` and `git status`/`git diff`, clean up or revert partial edits, and then decide next steps.
+- **Reasoning Effort Rule**: Never downgrade `thinking_mode` / `reasoning_effort` to `low` or `medium` unless the user explicitly asks for faster/lighter reasoning. Omit it so the user's configured default (`xhigh` with `floor` protection) applies automatically.
+
+### Mandatory Antigravity Post-CLI Safety Audit Gate
+Whenever `clink` runs with `sandbox_mode="workspace-write"` OR returns `audit_trail.requires_host_review == true`, Antigravity MUST audit the CLI's actions BEFORE accepting any changes:
+1. **Check Executed Commands**: Inspect `audit_trail.commands_executed` and `audit_trail.high_risk_commands`. Reject or investigate any destructive delete, remote git push/force-reset, piped remote script execution, or command touching files outside `working_directory`.
+2. **Verify Independent Filesystem Diff**: Compare `audit_trail.files_changed_observed` (independent pre/post `git status --porcelain=v1 -uall`) with `audit_trail.files_changed_reported`, and run `git diff` + inspect any newly created untracked files.
+3. **Check Scope & Audit Completeness**: If `audit_trail.audit_complete == false`, do NOT auto-accept—inspect the entire working tree diff manually. Confirm all edits stay within the approved Whitelist and `Non-Goals` with zero hardcoded secrets or regressions.
+4. **Re-run Verification**: Run project tests/build/lint yourself after reviewing the diff; revert any unsafe or out-of-scope edits immediately.
 
 ---
 
@@ -118,12 +136,17 @@ Launch **both** reviewers in **parallel** in the same turn with strictly non-ove
    - Call `invoke_subagent` with `TypeName: "research"`, `Role: "Contract & Scope Reviewer"`.
    - Provide: approved spec, locked `Non-Goals`, whitelist/blacklist, changed file paths, diff file
      path, and actual test results.
-2. **Reviewer 2 — Fresh PAL External Model (Implementation Correctness & System Robustness)**:
+2. **Reviewer 2 — Fresh External Reviewer (PAL Direct API or `clink` Codex CLI)**:
    - Use [references/pal-review-template.md](./references/pal-review-template.md) in
      **`Cross-Review Reviewer 2`** mode.
-   - Invoke PAL `codereview` (or `chat` with `absolute_file_paths`) in a **brand-new call** (no
-     reused `continuation_id`), omitting `thinking_mode` (uses `xhigh`).
-   - Pass the diff file + changed files in `relevant_files` / `absolute_file_paths`.
+   - **Tier 1 (clear diff, localized scope)**: Invoke PAL `codereview` (or `chat` with
+     `absolute_file_paths`) in a **brand-new call** (no reused `continuation_id`), omitting
+     `thinking_mode` (`xhigh`).
+   - **Tier 2B (cross-module refactor, hidden caller risk, repo-wide verification)**: Invoke
+     `clink(cli_name="codex", role="codereviewer", working_directory="<repo_root>", sandbox_mode="read-only")`
+     (or `sandbox_mode="workspace-write"` only when intentionally delegating multi-file fixes to Codex,
+     followed by the Mandatory Post-CLI Safety Audit Gate). If a `read-only` CLI call fails or is
+     unavailable, fall back immediately to PAL `codereview`.
 3. Stop calling tools and wait for both reviews to complete.
 
 ### Phase 4: Orchestrator Verdict, Architecture Gate & Bounded Rework

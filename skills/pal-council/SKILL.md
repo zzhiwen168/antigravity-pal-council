@@ -14,6 +14,12 @@ Use the `pal-mcp` MCP server to consult external models for second opinions, str
 - **`codereview`**: Get an independent external model's code review on critical changes, security-sensitive logic, or tricky bugs.
 - **`thinkdeep`** / **`debug`** / **`planner`** / **`challenge`**: Use for second-opinion deep analysis, root-cause debugging, implementation planning, or devil's-advocate pressure testing.
 - **`chat`**: Ask a specific external model a direct follow-up question, reusing `continuation_id` to preserve multi-turn context across tools.
+- **`clink`**: Bridge a request to an installed local AI CLI (`codex` default, `claude`, `gemini`) for full-repository autonomous exploration or workspace edits. Always pass `working_directory` (absolute repo path) and explicit `sandbox_mode` (`"read-only"` for safe repo-wide audit; `"workspace-write"` when permitting edits subject to Antigravity auditing `audit_trail.commands_executed`, `audit_trail.files_changed_observed`, and `git diff`). Supports optional `model` and `reasoning_effort` (`xhigh` default).
+
+## Choosing Between Direct PAL API vs `clink` CLI
+
+- **Direct PAL API (`codereview` / `chat` / `thinkdeep` / `consensus`)**: Prefer for single-module reviews, targeted fix verification, fast second opinions, and multi-model `consensus` debates (faster, lower token cost, cross-model).
+- **`clink` (`codex` preferred)**: Prefer for Tier 2B complex cross-module refactors, hidden caller impact audits, or delegated multi-file edits where autonomous repository search (`rg`, test runs) prevents missing context. If a `read-only` CLI call fails or is not installed, fall back to direct PAL API; if a `workspace-write` CLI call fails, inspect `audit_trail.files_changed_observed` & `git status` first—never blindly retry onto another backend.
 
 ## Reasoning Depth (`thinking_mode` / `reasoning_effort`)
 

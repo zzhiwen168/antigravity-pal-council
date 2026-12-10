@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import shutil
+import signal
 import tempfile
 import time
 from collections.abc import Sequence
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from clink.constants import DEFAULT_STREAM_LIMIT
-from clink.models import ResolvedCLIClient, ResolvedCLIRole
+from clink.models import CLIRunOptions, ResolvedCLIClient, ResolvedCLIRole
 from clink.parsers import BaseParser, ParsedCLIResponse, ParserError, get_parser
 
 logger = logging.getLogger("clink.agent")
@@ -44,8 +45,92 @@ class CLIAgentError(RuntimeError):
         self.stderr = stderr
 
 
+def resolve_executable_command(command: Sequence[str], cli_name: str) -> list[str]:
+    """Deterministically resolve the executable without shell concatenation (Windows + POSIX)."""
+    cmd = list(command)
+    if not cmd:
+        raise CLIAgentError(f"Empty command configured for CLI '{cli_name}'.")
+
+    executable_name = cmd[0]
+    args = cmd[1:]
+
+    resolved: str | None = None
+    candidate_path = Path(executable_name)
+    if candidate_path.is_file():
+        resolved = str(candidate_path.resolve())
+    else:
+        resolved = shutil.which(executable_name)
+
+    if resolved is None:
+        raise CLIAgentError(
+            f"Executable '{executable_name}' not found in PATH for CLI '{cli_name}'. "
+            f"Ensure the command is installed and accessible."
+        )
+
+    if os.name == "nt":
+        resolved_path = Path(resolved)
+        suffix = resolved_path.suffix.lower()
+        # Prefer native .exe/.com over .cmd/.ps1 shims in the same directory
+        if suffix in {".ps1", ".cmd", ".bat", ""}:
+            for ext in (".exe", ".com"):
+                sibling = resolved_path.with_suffix(ext)
+                if sibling.is_file():
+                    return [str(sibling), *args]
+        if suffix == ".ps1":
+            # PowerShell -File passes argv literally without cmd.exe metacharacter expansion
+            ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or shutil.which("powershell")
+            if ps_exe is None:
+                raise CLIAgentError(
+                    f"CLI '{cli_name}' resolved to PowerShell script '{resolved}', but PowerShell was not found in PATH."
+                )
+            return [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", resolved, *args]
+
+    return [resolved, *args]
+
+
+async def terminate_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Terminate the CLI subprocess AND all of its descendant child processes."""
+    pid = process.pid
+    if pid is None:
+        return
+
+    try:
+        if os.name == "nt":
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill",
+                    "/PID",
+                    str(pid),
+                    "/T",
+                    "/F",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5.0)
+            except Exception:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        else:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+    finally:
+        try:
+            await asyncio.wait_for(process.communicate(), timeout=5.0)
+        except Exception:
+            pass
+
+
 class BaseCLIAgent:
     """Execute a configured CLI command and parse its output."""
+
+    enforcement_kind: str = "unverified"
 
     def __init__(self, client: ResolvedCLIClient):
         self.client = client
@@ -60,29 +145,25 @@ class BaseCLIAgent:
         system_prompt: str | None = None,
         files: Sequence[str],
         images: Sequence[str],
+        run_options: CLIRunOptions | None = None,
     ) -> AgentOutput:
-        # Files and images are already embedded into the prompt by the tool; they are
+        # Files and images are already referenced in the prompt by the tool; they are
         # accepted here only to keep parity with SimpleTool callers.
         _ = (files, images)
-        # The runner simply executes the configured CLI command for the selected role.
-        command = self._build_command(role=role, system_prompt=system_prompt)
+        command = self._build_command(role=role, system_prompt=system_prompt, run_options=run_options)
         env = self._build_environment()
-
-        # Resolve executable path for cross-platform compatibility (especially Windows)
-        executable_name = command[0]
-        resolved_executable = shutil.which(executable_name)
-        if resolved_executable is None:
-            raise CLIAgentError(
-                f"Executable '{executable_name}' not found in PATH for CLI '{self.client.name}'. "
-                f"Ensure the command is installed and accessible."
-            )
-        command[0] = resolved_executable
+        command = resolve_executable_command(command, self.client.name)
 
         sanitized_command = list(command)
 
-        cwd = str(self.client.working_dir) if self.client.working_dir else None
-        limit = DEFAULT_STREAM_LIMIT
+        if run_options and run_options.working_directory:
+            cwd = str(run_options.working_directory)
+        elif self.client.working_dir:
+            cwd = str(self.client.working_dir)
+        else:
+            cwd = None
 
+        limit = DEFAULT_STREAM_LIMIT
         stdout_text = ""
         stderr_text = ""
         output_file_content: str | None = None
@@ -107,18 +188,23 @@ class BaseCLIAgent:
         if cwd:
             self._logger.debug("Working directory: %s", cwd)
 
+        popen_kwargs: dict[str, object] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "cwd": cwd,
+            "limit": limit,
+            "env": env,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
         try:
-            process = await asyncio.create_subprocess_exec(
-                *command_with_output_flag,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=cwd,
-                limit=limit,
-                env=env,
-            )
+            process = await asyncio.create_subprocess_exec(*command_with_output_flag, **popen_kwargs)
         except FileNotFoundError as exc:
             raise CLIAgentError(f"Executable not found for CLI '{self.client.name}': {exc}") from exc
+        except OSError as exc:
+            raise CLIAgentError(f"Failed to launch CLI '{self.client.name}': {exc}") from exc
 
         try:
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
@@ -126,12 +212,14 @@ class BaseCLIAgent:
                 timeout=self.client.timeout_seconds,
             )
         except asyncio.TimeoutError as exc:
-            process.kill()
-            await process.communicate()
+            await terminate_process_tree(process)
             raise CLIAgentError(
                 f"CLI '{self.client.name}' timed out after {self.client.timeout_seconds} seconds",
                 returncode=None,
             ) from exc
+        except asyncio.CancelledError:
+            await terminate_process_tree(process)
+            raise
 
         duration = time.monotonic() - start_time
         return_code = process.returncode
@@ -190,12 +278,18 @@ class BaseCLIAgent:
             output_file_content=output_file_content,
         )
 
-    def _build_command(self, *, role: ResolvedCLIRole, system_prompt: str | None) -> list[str]:
+    def _build_command(
+        self,
+        *,
+        role: ResolvedCLIRole,
+        system_prompt: str | None,
+        run_options: CLIRunOptions | None = None,
+    ) -> list[str]:
+        _ = (system_prompt, run_options)
         base = list(self.client.executable)
         base.extend(self.client.internal_args)
         base.extend(self.client.config_args)
         base.extend(role.role_args)
-
         return base
 
     def _build_environment(self) -> dict[str, str]:
@@ -217,10 +311,4 @@ class BaseCLIAgent:
         duration_seconds: float,
         output_file_content: str | None,
     ) -> AgentOutput | None:
-        """Hook for subclasses to convert CLI errors into successful outputs.
-
-        Return an AgentOutput to treat the failure as success, or None to signal
-        that normal error handling should proceed.
-        """
-
         return None

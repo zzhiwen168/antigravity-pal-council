@@ -1132,6 +1132,29 @@ input:focus, select:focus {
   color: var(--muted);
 }
 
+.cli-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.cli-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.cli-pill.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: transparent;
+}
+
 @media (max-width: 720px) {
   .pricing-row {
     grid-template-columns: 1fr 1fr;

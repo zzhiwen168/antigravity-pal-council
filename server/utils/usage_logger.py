@@ -488,6 +488,7 @@ def record_cli_usage(
     *,
     cli_name: str,
     model_used: str = "",
+    reasoning_effort: str = "",
     latency_ms: int = 0,
     status: str = "ok",
     error: str = "",
@@ -504,6 +505,7 @@ def record_cli_usage(
         )
         rec["tool_name"] = ctx.get("tool_name") or "clink"
         rec["model_used"] = str(model_used or cli_name)
+        rec["reasoning_effort"] = str(reasoning_effort or "")
         rec["latency_ms"] = max(0, int(latency_ms))
         rec["status"] = "error" if status == "error" else "ok"
         rec["error"] = _redact_secrets(str(error or ""))[:140]

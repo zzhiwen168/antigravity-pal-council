@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ALL_TOOLS,
   MODEL_CATALOGS,
+  detectLocalClis,
   fetchOpenAICompatibleModels,
   normalizeUrlForCompare,
   probeOpenAICompatibleModel,
@@ -245,6 +246,11 @@ async function dispatchApi(route, method, data) {
       return jsonPayload({ ok: true, ...savePricingConfig(SERVER_DIR, data || {}) });
     }
 
+    if (route === '/api/cli-status' && method === 'GET') {
+      const force = String(data?.refresh || '').toLowerCase() === 'true' || data?.refresh === '1';
+      return jsonPayload(await detectLocalClis(force));
+    }
+
     return jsonPayload({ ok: false, error: `Unknown route: ${method} ${route}` }, 404);
   } catch (err) {
     const status = Number.isInteger(err?.statusCode) ? err.statusCode : 400;
@@ -310,6 +316,7 @@ async function startSidecar() {
   registerApi('/api/usage/clear', 'POST');
   registerApi('/api/pricing', 'GET');
   registerApi('/api/pricing', 'POST');
+  registerApi('/api/cli-status', 'GET');
 
   process.once('SIGINT', () => process.exit(0));
   process.once('SIGTERM', () => process.exit(0));

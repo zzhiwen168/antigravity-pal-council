@@ -24,6 +24,11 @@
     'REASONING_EFFORT_POLICY',
     'PAL_FALLBACK_MODEL',
     'PAL_CONSENSUS_CONCURRENCY',
+    'PAL_REVIEW_ROUTING_MODE',
+    'PAL_PREFERRED_CLI',
+    'PAL_CLI_DEFAULT_SANDBOX',
+    'PAL_CLI_DEFAULT_MODEL',
+    'PAL_CLI_ALLOWED_ROOTS',
     'LOG_LEVEL',
   ];
 
@@ -78,6 +83,7 @@
 
     // Pricing state
     pricing: { currency: 'USD', usdToCny: 7.2, models: {} },
+    cliStatus: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1202,6 +1208,10 @@
     if (previewCb) {
       previewCb.checked = String(state.env.PAL_LOG_PROMPT_PREVIEW || '').toLowerCase() === 'true';
     }
+    const cliWriteCb = $('env-PAL_CLI_ALLOW_WRITE');
+    if (cliWriteCb) {
+      cliWriteCb.checked = String(state.env.PAL_CLI_ALLOW_WRITE || 'true').toLowerCase() !== 'false';
+    }
 
     $('env-file-path').textContent = state.envPath || '';
     setMiniBadge('badge-openrouter', Boolean(state.secretStatus.OPENROUTER_API_KEY?.configured));
@@ -1303,6 +1313,15 @@
       const prevPreview = String(state.env.PAL_LOG_PROMPT_PREVIEW || 'false').toLowerCase() === 'true' ? 'true' : 'false';
       if (curPreview !== prevPreview) {
         patch.PAL_LOG_PROMPT_PREVIEW = curPreview;
+      }
+    }
+
+    const cliWriteCb = $('env-PAL_CLI_ALLOW_WRITE');
+    if (cliWriteCb) {
+      const curWrite = cliWriteCb.checked ? 'true' : 'false';
+      const prevWrite = String(state.env.PAL_CLI_ALLOW_WRITE || 'true').toLowerCase() !== 'false' ? 'true' : 'false';
+      if (curWrite !== prevWrite) {
+        patch.PAL_CLI_ALLOW_WRITE = curWrite;
       }
     }
 
@@ -1840,6 +1859,40 @@
     }
   }
 
+  function renderCliStatus() {
+    const box = $('cli-status-badges');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!Array.isArray(state.cliStatus) || state.cliStatus.length === 0) {
+      const sp = document.createElement('span');
+      sp.className = 'hint';
+      sp.textContent = '尚未检测到本地 CLI 状态，可点击右侧按钮重新检测。';
+      box.appendChild(sp);
+      return;
+    }
+    const kindLabel = (k) => (k === 'os_sandbox' ? 'OS 沙箱' : k === 'tool_permission' ? '工具权限' : '无沙箱验证');
+    for (const cli of state.cliStatus) {
+      const pill = document.createElement('span');
+      pill.className = `cli-pill${cli.installed ? ' ok' : ''}`;
+      pill.textContent = cli.installed
+        ? `${cli.name}: 已就绪${cli.version ? ` (${cli.version})` : ''} · ${kindLabel(cli.enforcementKind)}`
+        : `${cli.name}: 未安装`;
+      if (cli.path) pill.title = cli.path;
+      box.appendChild(pill);
+    }
+  }
+
+  async function loadCliStatus(forceRefresh = false) {
+    try {
+      const res = await apiFetch(`/api/cli-status${forceRefresh ? '?refresh=true' : ''}`);
+      state.cliStatus = Array.isArray(res.clis) ? res.clis : [];
+      renderCliStatus();
+      if (forceRefresh) showToast('已刷新本机 CLI 检测状态');
+    } catch (err) {
+      if (forceRefresh) showToast(`检测 CLI 失败: ${err.message}`, 'err');
+    }
+  }
+
   async function loadAll(catalogKey = state.currentCatalogKey) {
     try {
       const data = await apiFetch(`/api/state?catalog=${encodeURIComponent(catalogKey)}`);
@@ -2069,6 +2122,7 @@
     });
 
     $('btn-probe-custom')?.addEventListener('click', probeCustomModel);
+    $('btn-detect-clis')?.addEventListener('click', () => loadCliStatus(true));
 
     document.querySelectorAll('.btn-test-provider').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2114,5 +2168,6 @@
   setupAutoRefresh();
   loadAll('custom');
   loadPricing();
+  loadCliStatus(false);
   loadUsage({ resetPage: true });
 })();

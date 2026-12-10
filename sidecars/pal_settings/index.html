@@ -659,6 +659,58 @@
         <div class="card">
           <div class="card-head">
             <div>
+              <h2>API + CLI 混合智能路由（<code>clink</code> 本地 CLI 与沙箱边界）</h2>
+              <p class="hint">结合任务复杂度在直连 API（快/省/多模型 <code>consensus</code>）与本地 CLI（全仓库自主探索/修改 + 主控审计）之间自动分流；首选默认 <code>codex</code>。</p>
+            </div>
+            <button type="button" id="btn-detect-clis" class="btn btn-secondary btn-sm">重新检测本地 CLI</button>
+          </div>
+          <div id="cli-status-badges" class="cli-status-row">
+            <span class="hint">正在检测本机 Codex / Claude / Gemini CLI...</span>
+          </div>
+          <div class="grid-2" style="margin-top:10px;">
+            <label class="field">
+              <span>审查与协作路由模式 (<code>PAL_REVIEW_ROUTING_MODE</code>)</span>
+              <select id="env-PAL_REVIEW_ROUTING_MODE">
+                <option value="auto">auto（推荐：按复杂度自动在 PAL API 与本地 CLI 之间选路）</option>
+                <option value="api_only">api_only（始终走直连 API，不调用本地 CLI）</option>
+                <option value="cli_preferred">cli_preferred（优先使用本地 CLI 自主探索仓库，不可用时只读任务回退 API）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>首选本地 CLI (<code>PAL_PREFERRED_CLI</code>)</span>
+              <select id="env-PAL_PREFERRED_CLI">
+                <option value="codex">codex（默认 · GPT 模型 + OS 级沙箱）</option>
+                <option value="claude">claude（Claude Code CLI · 工具权限边界）</option>
+                <option value="gemini">gemini（Gemini CLI）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>CLI 默认沙箱模式 (<code>PAL_CLI_DEFAULT_SANDBOX</code>)</span>
+              <select id="env-PAL_CLI_DEFAULT_SANDBOX">
+                <option value="read-only">read-only（默认只读；按需由主控显式开启 workspace-write）</option>
+                <option value="workspace-write">workspace-write（允许修改工作区文件，由 Antigravity 审核命令与 Diff）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>CLI 默认模型覆盖 (<code>PAL_CLI_DEFAULT_MODEL</code>，可选)</span>
+              <input type="text" id="env-PAL_CLI_DEFAULT_MODEL" placeholder="留空跟随 CLI 默认配置（如 gpt-5.2）" />
+            </label>
+            <label class="field span-2">
+              <span>允许的 CLI 工作区根目录白名单 (<code>PAL_CLI_ALLOWED_ROOTS</code>，可选，英文逗号分隔)</span>
+              <input type="text" id="env-PAL_CLI_ALLOWED_ROOTS" placeholder="留空不限目录（始终拒绝磁盘根目录）；填路径后仅允许在这些目录下启动 CLI" />
+            </label>
+          </div>
+          <div class="checks-row">
+            <label class="check-pill">
+              <input type="checkbox" id="env-PAL_CLI_ALLOW_WRITE" checked />
+              允许 <code>clink</code> 在 <code>workspace-write</code> 模式下修改工作区文件 (<code>PAL_CLI_ALLOW_WRITE</code>；关闭后硬拦截一切 CLI 写权限请求)
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
               <h2>MCP 工具启停开关（节省上下文 Token）</h2>
               <p class="hint">勾选的工具会对 Antigravity 暴露；关闭不常用的工具可减少每轮注入的工具 Schema Token。<code>listmodels</code> 与 <code>version</code> 始终启用。</p>
             </div>

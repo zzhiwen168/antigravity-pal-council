@@ -697,6 +697,9 @@ class BaseWorkflowMixin(ABC):
             if not continuation_id and request.step_number == 1:
                 clean_args = {k: v for k, v in arguments.items() if k not in ["_model_context", "_resolved_model_name"]}
                 continuation_id = create_thread(self.get_name(), clean_args)
+                # Reset per-workflow singleton state so new threads never inherit prior sessions' history
+                self.work_history = []
+                self.consolidated_findings = ConsolidatedFindings()
                 self.initial_request = request.step
                 # Allow tools to store initial description for expert analysis
                 self.store_initial_issue(request.step)

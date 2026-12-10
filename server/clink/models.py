@@ -73,6 +73,15 @@ class ResolvedCLIRole(BaseModel):
     description: str | None = None
 
 
+class CLIRunOptions(BaseModel):
+    """Per-invocation runtime options passed to a CLI agent runner."""
+
+    working_directory: Path | None = None
+    sandbox_mode: str = "read-only"
+    model: str | None = None
+    reasoning_effort: str | None = None
+
+
 class ResolvedCLIClient(BaseModel):
     """Runtime configuration after merging defaults and validating paths."""
 

@@ -252,12 +252,19 @@ async function runTests() {
     assert.equal(stateJson.env.PAL_CONSENSUS_CONCURRENCY, '2');
     assert.equal(stateJson.env.PAL_FALLBACK_MODEL, '');
 
-    // Save fallback & concurrency while omitting secret -> secret must remain intact on disk
+    // Save fallback, concurrency & CLI routing while omitting secret -> secret must remain intact on disk
     const rEnvSave = await fetch(`${sidecar.baseUrl}/api/env`, {
       method: 'POST',
       headers: authedHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
-        env: { PAL_FALLBACK_MODEL: 'qwen3:32b', PAL_CONSENSUS_CONCURRENCY: '3' },
+        env: {
+          PAL_FALLBACK_MODEL: 'qwen3:32b',
+          PAL_CONSENSUS_CONCURRENCY: '3',
+          PAL_REVIEW_ROUTING_MODE: 'cli_preferred',
+          PAL_PREFERRED_CLI: 'codex',
+          PAL_CLI_DEFAULT_SANDBOX: 'workspace-write',
+          PAL_CLI_ALLOW_WRITE: 'true',
+        },
         expectedRevision: stateJson.envRevision,
       }),
     });
@@ -267,7 +274,23 @@ async function runTests() {
     const envSaved = JSON.parse(envSavedText);
     assert.equal(envSaved.env.PAL_FALLBACK_MODEL, 'qwen3:32b');
     assert.equal(envSaved.env.PAL_CONSENSUS_CONCURRENCY, '3');
+    assert.equal(envSaved.env.PAL_REVIEW_ROUTING_MODE, 'cli_preferred');
+    assert.equal(envSaved.env.PAL_PREFERRED_CLI, 'codex');
+    assert.equal(envSaved.env.PAL_CLI_DEFAULT_SANDBOX, 'workspace-write');
+    assert.equal(envSaved.env.PAL_CLI_ALLOW_WRITE, 'true');
     assert.ok(readFileSync(join(tempRoot, '.env'), 'utf8').includes(SECRET_KEY), 'Untouched secret must be preserved');
+
+    // Local CLI detection endpoint returns structured metadata without errors
+    const rCliStatus = await fetch(`${sidecar.baseUrl}/api/cli-status`, { headers: authedHeaders() });
+    assert.equal(rCliStatus.status, 200);
+    const cliStatus = await rCliStatus.json();
+    assert.equal(cliStatus.ok, true);
+    assert.ok(Array.isArray(cliStatus.clis) && cliStatus.clis.length === 3);
+    assert.deepEqual(
+      cliStatus.clis.map((c) => c.id),
+      ['codex', 'claude', 'gemini']
+    );
+    assert.equal(cliStatus.clis[0].enforcementKind, 'os_sandbox');
 
     // Stale expectedRevision -> 409 Conflict
     const rEnv409 = await fetch(`${sidecar.baseUrl}/api/env`, {

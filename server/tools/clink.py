@@ -13,12 +13,24 @@ from pydantic import BaseModel, Field
 
 from clink import get_registry
 from clink.agents import AgentOutput, CLIAgentError, create_agent
-from clink.models import ResolvedCLIClient, ResolvedCLIRole
+from clink.audit import (
+    VALID_CLI_EFFORTS,
+    VALID_SANDBOX_MODES,
+    build_audit_trail,
+    capture_git_snapshot,
+    diff_git_snapshots,
+    resolve_cli_reasoning_effort,
+    resolve_sandbox_mode,
+    validate_model_override,
+    validate_working_directory,
+)
+from clink.models import CLIRunOptions, ResolvedCLIClient, ResolvedCLIRole
 from config import TEMPERATURE_BALANCED
 from tools.models import ToolModelCategory, ToolOutput
 from tools.shared.base_models import COMMON_FIELD_DESCRIPTIONS
 from tools.shared.exceptions import ToolExecutionError
 from tools.simple.base import SchemaBuilder, SimpleTool
+from utils.env import get_env
 
 logger = logging.getLogger(__name__)
 
@@ -32,11 +44,30 @@ class CLinkRequest(BaseModel):
     prompt: str = Field(..., description="Prompt forwarded to the target CLI.")
     cli_name: str | None = Field(
         default=None,
-        description="Configured CLI client name to invoke. Defaults to the first configured CLI if omitted.",
+        description="Configured CLI client name to invoke (defaults to PAL_PREFERRED_CLI or codex).",
     )
     role: str | None = Field(
         default=None,
         description="Optional role preset defined in the CLI configuration (defaults to 'default').",
+    )
+    working_directory: str | None = Field(
+        default=None,
+        description="Absolute path to the target project/repository working directory for CLI execution and git audit.",
+    )
+    sandbox_mode: str | None = Field(
+        default=None,
+        description=(
+            "Execution boundary: 'read-only' (safe inspection/review) or 'workspace-write' "
+            "(allows workspace edits subject to host audit; requires PAL_CLI_ALLOW_WRITE=true)."
+        ),
+    )
+    model: str | None = Field(
+        default=None,
+        description="Optional model override forwarded to the CLI (e.g. gpt-5.2, sonnet).",
+    )
+    reasoning_effort: str | None = Field(
+        default=None,
+        description="Optional reasoning depth override (minimal, low, medium, high, xhigh, max).",
     )
     absolute_file_paths: list[str] = Field(
         default_factory=list,
@@ -66,7 +97,9 @@ class CLinkTool(SimpleTool):
         self._cli_names = self._registry.list_clients()
         self._role_map: dict[str, list[str]] = {name: self._registry.list_roles(name) for name in self._cli_names}
         self._all_roles: list[str] = sorted({role for roles in self._role_map.values() for role in roles})
-        if "gemini" in self._cli_names:
+        if "codex" in self._cli_names:
+            self._default_cli_name = "codex"
+        elif "gemini" in self._cli_names:
             self._default_cli_name = "gemini"
         else:
             self._default_cli_name = self._cli_names[0] if self._cli_names else None
@@ -78,12 +111,12 @@ class CLinkTool(SimpleTool):
 
     def get_description(self) -> str:
         return (
-            "Link a request to an external AI CLI (Gemini CLI, Qwen CLI, etc.) through PAL MCP to reuse "
-            "their capabilities inside existing workflows."
+            "Link a request to an external AI CLI (Codex CLI, Claude Code CLI, Gemini CLI) with "
+            "sandboxed working-directory execution and structured command/file audit trails."
         )
 
     def get_annotations(self) -> dict[str, Any]:
-        return {"readOnlyHint": True}
+        return {"readOnlyHint": False}
 
     def requires_model(self) -> bool:
         return False
@@ -140,6 +173,30 @@ class CLinkTool(SimpleTool):
                 "enum": self._all_roles or ["default"],
                 "description": role_description,
             },
+            "working_directory": {
+                "type": "string",
+                "description": (
+                    "Absolute path to the target project/repository root. Strongly recommended for repo-wide "
+                    "exploration, edits, and independent pre/post git change auditing."
+                ),
+            },
+            "sandbox_mode": {
+                "type": "string",
+                "enum": list(VALID_SANDBOX_MODES),
+                "description": (
+                    "Execution boundary: 'read-only' (default for codereviewer/planner) or 'workspace-write' "
+                    "(allows workspace edits; host must audit audit_trail commands & git diff before accepting)."
+                ),
+            },
+            "model": {
+                "type": "string",
+                "description": "Optional CLI model override (omit to use CLI default or PAL_CLI_DEFAULT_MODEL).",
+            },
+            "reasoning_effort": {
+                "type": "string",
+                "enum": list(VALID_CLI_EFFORTS),
+                "description": "Optional reasoning depth override (defaults to DEFAULT_REASONING_EFFORT, usually xhigh).",
+            },
             "absolute_file_paths": SchemaBuilder.SIMPLE_FIELD_SCHEMAS["absolute_file_paths"],
             "images": SchemaBuilder.COMMON_FIELD_SCHEMAS["images"],
             "continuation_id": SchemaBuilder.COMMON_FIELD_SCHEMAS["continuation_id"],
@@ -151,9 +208,6 @@ class CLinkTool(SimpleTool):
             "required": ["prompt"],
             "additionalProperties": False,
         }
-
-        if len(self._cli_names) > 1:
-            schema["required"].append("cli_name")
 
         return schema
 
@@ -169,7 +223,8 @@ class CLinkTool(SimpleTool):
         if path_error:
             self._raise_tool_error(path_error)
 
-        selected_cli = request.cli_name or self._default_cli_name
+        preferred_env = str(get_env("PAL_PREFERRED_CLI", "") or "").strip().lower()
+        selected_cli = request.cli_name or (preferred_env if preferred_env in self._cli_names else None) or self._default_cli_name
         if not selected_cli:
             self._raise_tool_error("No CLI clients are configured for clink.")
 
@@ -182,6 +237,23 @@ class CLinkTool(SimpleTool):
             role_config = client_config.get_role(request.role)
         except KeyError as exc:
             self._raise_tool_error(str(exc))
+
+        try:
+            resolved_wd = validate_working_directory(request.working_directory)
+            requested_sandbox, effective_sandbox = resolve_sandbox_mode(
+                request.sandbox_mode, role_name=role_config.name
+            )
+            model_override = validate_model_override(request.model)
+            reasoning_effort = resolve_cli_reasoning_effort(request.reasoning_effort)
+        except ValueError as exc:
+            self._raise_tool_error(str(exc))
+
+        run_options = CLIRunOptions(
+            working_directory=resolved_wd,
+            sandbox_mode=effective_sandbox,
+            model=model_override,
+            reasoning_effort=reasoning_effort,
+        )
 
         absolute_file_paths = self.get_request_files(request)
         images = self.get_request_images(request)
@@ -198,6 +270,9 @@ class CLinkTool(SimpleTool):
                 role_config,
                 system_prompt=system_prompt_text,
                 include_system_prompt=include_system_prompt,
+                client_name=client_config.name,
+                sandbox_mode=effective_sandbox,
+                working_directory=resolved_wd,
             )
         except Exception as exc:
             logger.exception("Failed to prepare clink prompt")
@@ -207,6 +282,10 @@ class CLinkTool(SimpleTool):
         from utils.usage_logger import record_cli_usage
 
         agent = create_agent(client_config)
+        enforcement_kind = getattr(agent, "enforcement_kind", "unverified")
+        audit_dir = resolved_wd or client_config.working_dir
+        before_snapshot = capture_git_snapshot(audit_dir)
+
         _cli_started = _time.perf_counter()
         try:
             result = await agent.run(
@@ -215,31 +294,70 @@ class CLinkTool(SimpleTool):
                 system_prompt=system_prompt_text if system_prompt_text.strip() else None,
                 files=absolute_file_paths,
                 images=images,
+                run_options=run_options,
             )
         except CLIAgentError as exc:
+            after_snapshot = capture_git_snapshot(audit_dir)
+            fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
+            audit_trail = build_audit_trail(
+                cli_name=client_config.name,
+                role_name=role_config.name,
+                working_directory=audit_dir,
+                requested_sandbox=requested_sandbox,
+                effective_sandbox=effective_sandbox,
+                enforcement_kind=enforcement_kind,
+                model_used=model_override or client_config.name,
+                reasoning_effort=reasoning_effort,
+                return_code=exc.returncode,
+                parsed_metadata=None,
+                fs_diff=fs_diff,
+            )
             record_cli_usage(
                 cli_name=client_config.name,
+                model_used=model_override or client_config.name,
+                reasoning_effort=reasoning_effort or "",
                 latency_ms=int((_time.perf_counter() - _cli_started) * 1000),
                 status="error",
                 error=str(exc),
             )
             metadata = self._build_error_metadata(client_config, exc)
+            metadata["audit_trail"] = audit_trail
             self._raise_tool_error(
                 f"CLI '{client_config.name}' execution failed: {exc}",
                 metadata=metadata,
             )
 
+        after_snapshot = capture_git_snapshot(audit_dir)
+        fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
+
         _parsed_meta = result.parsed.metadata if isinstance(getattr(result.parsed, "metadata", None), dict) else {}
         _cli_usage = _parsed_meta.get("usage") if isinstance(_parsed_meta.get("usage"), dict) else None
+        effective_model = str(_parsed_meta.get("model_used") or model_override or client_config.name)
+        audit_trail = build_audit_trail(
+            cli_name=client_config.name,
+            role_name=role_config.name,
+            working_directory=audit_dir,
+            requested_sandbox=requested_sandbox,
+            effective_sandbox=effective_sandbox,
+            enforcement_kind=enforcement_kind,
+            model_used=effective_model,
+            reasoning_effort=reasoning_effort,
+            return_code=result.returncode,
+            parsed_metadata=_parsed_meta,
+            fs_diff=fs_diff,
+        )
+
         record_cli_usage(
             cli_name=client_config.name,
-            model_used=str(_parsed_meta.get("model_used") or client_config.name),
+            model_used=effective_model,
+            reasoning_effort=reasoning_effort or "",
             latency_ms=int((_time.perf_counter() - _cli_started) * 1000),
             status="ok",
             usage=_cli_usage,
         )
 
         metadata = self._build_success_metadata(client_config, role_config, result)
+        metadata["audit_trail"] = audit_trail
         metadata = self._prune_metadata(metadata, client_config, reason="normal")
 
         content, metadata = self._apply_output_limit(
@@ -297,12 +415,15 @@ class CLinkTool(SimpleTool):
         *,
         system_prompt: str,
         include_system_prompt: bool,
+        client_name: str = "cli",
+        sandbox_mode: str = "read-only",
+        working_directory: Path | None = None,
     ) -> str:
         """Load the role prompt and assemble the final user message."""
         self._active_system_prompt = system_prompt
         try:
             user_content = self.handle_prompt_file_with_fallback(request).strip()
-            guidance = self._agent_capabilities_guidance()
+            guidance = self._agent_capabilities_guidance(client_name, sandbox_mode, working_directory)
             file_section = self._format_file_references(self.get_request_files(request))
 
             sections: list[str] = []
@@ -431,7 +552,9 @@ class CLinkTool(SimpleTool):
         reason: str,
     ) -> dict[str, Any]:
         cleaned = dict(metadata)
+        # Drop bulky raw event arrays while strictly preserving structured `audit_trail`
         events = cleaned.pop("events", None)
+        cleaned.pop("raw_events", None)
         if events is not None:
             cleaned[f"events_removed_for_{reason}"] = True
             logger.debug(
@@ -458,12 +581,33 @@ class CLinkTool(SimpleTool):
         error_output = ToolOutput(status="error", content=message, content_type="text", metadata=metadata)
         raise ToolExecutionError(error_output.model_dump_json())
 
-    def _agent_capabilities_guidance(self) -> str:
+    def _agent_capabilities_guidance(
+        self,
+        client_name: str = "cli",
+        sandbox_mode: str = "read-only",
+        working_directory: Path | None = None,
+    ) -> str:
+        cli_label = {
+            "codex": "Codex CLI",
+            "claude": "Claude Code CLI",
+            "gemini": "Gemini CLI",
+        }.get(client_name.lower(), f"{client_name} CLI")
+        wd_note = f" Working root: {working_directory}." if working_directory else ""
+        if sandbox_mode == "workspace-write":
+            mode_note = (
+                "Execution mode: workspace-write. Stay strictly within the working directory, avoid destructive "
+                "or remote-mutating shell commands (e.g. rm -rf, git push, git reset --hard), and clearly list "
+                "every modified file and key command executed so the host orchestrator can audit all changes."
+            )
+        else:
+            mode_note = (
+                "Execution mode: read-only. Do NOT modify files or mutate repository state; inspect code, trace "
+                "callers/tests directly with your read-only tools, and return evidence-backed findings."
+            )
         return (
-            "You are operating through the Gemini CLI agent. You have access to your full suite of "
-            "CLI capabilities—including launching web searches, reading files, and using any other "
-            "available tools. Gather current information yourself and deliver the final answer without "
-            "asking the PAL MCP host to perform searches or file reads."
+            f"You are operating through the {cli_label} agent invoked by PAL MCP.{wd_note} {mode_note} "
+            "Gather code context directly inside the repository and deliver the final answer without asking "
+            "the host to perform file reads for you."
         )
 
     def _format_file_references(self, files: list[str]) -> str:

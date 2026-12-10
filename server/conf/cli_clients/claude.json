@@ -1,12 +1,7 @@
 {
   "name": "claude",
   "command": "claude",
-  "additional_args": [
-    "--permission-mode",
-    "acceptEdits",
-    "--model",
-    "sonnet"
-  ],
+  "additional_args": [],
   "env": {},
   "roles": {
     "default": {

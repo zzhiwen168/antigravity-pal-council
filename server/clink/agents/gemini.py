@@ -5,17 +5,33 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from clink.models import ResolvedCLIClient
+from clink.models import CLIRunOptions, ResolvedCLIClient, ResolvedCLIRole
 from clink.parsers.base import ParsedCLIResponse
 
-from .base import AgentOutput, BaseCLIAgent
+from .base import AgentOutput, BaseCLIAgent, CLIAgentError
 
 
 class GeminiAgent(BaseCLIAgent):
     """Gemini-specific behaviour."""
 
+    enforcement_kind: str = "unverified"
+
     def __init__(self, client: ResolvedCLIClient):
         super().__init__(client)
+
+    def _build_command(
+        self,
+        *,
+        role: ResolvedCLIRole,
+        system_prompt: str | None,
+        run_options: CLIRunOptions | None = None,
+    ) -> list[str]:
+        if run_options and run_options.sandbox_mode == "workspace-write":
+            raise CLIAgentError(
+                "Gemini CLI does not declare a verified workspace-write sandbox mode in clink; "
+                "use cli_name='codex' or 'claude' for workspace-write operations."
+            )
+        return super()._build_command(role=role, system_prompt=system_prompt, run_options=run_options)
 
     def _recover_from_error(
         self,
