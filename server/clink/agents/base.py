@@ -1,4 +1,4 @@
-"""Execute configured CLI agents for the clink tool and parse output."""
+"""Execute configured CLI agents for the clink tool with incremental streaming & tree cleanup."""
 
 from __future__ import annotations
 
@@ -10,15 +10,18 @@ import shutil
 import signal
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from clink.constants import DEFAULT_STREAM_LIMIT
 from clink.models import CLIRunOptions, ResolvedCLIClient, ResolvedCLIRole
 from clink.parsers import BaseParser, ParsedCLIResponse, ParserError, get_parser
 
 logger = logging.getLogger("clink.agent")
+
+ProgressCallback = Callable[[float, str], Awaitable[None]]
 
 
 @dataclass
@@ -38,11 +41,20 @@ class AgentOutput:
 class CLIAgentError(RuntimeError):
     """Raised when a CLI agent fails (non-zero exit, timeout, parse errors)."""
 
-    def __init__(self, message: str, *, returncode: int | None = None, stdout: str = "", stderr: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        returncode: int | None = None,
+        stdout: str = "",
+        stderr: str = "",
+        partial_metadata: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
+        self.partial_metadata = partial_metadata or {}
 
 
 def resolve_executable_command(command: Sequence[str], cli_name: str) -> list[str]:
@@ -70,14 +82,12 @@ def resolve_executable_command(command: Sequence[str], cli_name: str) -> list[st
     if os.name == "nt":
         resolved_path = Path(resolved)
         suffix = resolved_path.suffix.lower()
-        # Prefer native .exe/.com over .cmd/.ps1 shims in the same directory
         if suffix in {".ps1", ".cmd", ".bat", ""}:
             for ext in (".exe", ".com"):
                 sibling = resolved_path.with_suffix(ext)
                 if sibling.is_file():
                     return [str(sibling), *args]
         if suffix == ".ps1":
-            # PowerShell -File passes argv literally without cmd.exe metacharacter expansion
             ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh.exe") or shutil.which("powershell")
             if ps_exe is None:
                 raise CLIAgentError(
@@ -122,13 +132,58 @@ async def terminate_process_tree(process: asyncio.subprocess.Process) -> None:
                     pass
     finally:
         try:
-            await asyncio.wait_for(process.communicate(), timeout=5.0)
+            await asyncio.wait_for(process.wait(), timeout=5.0)
         except Exception:
             pass
 
 
+async def _write_stdin_safe(stdin: asyncio.StreamWriter | None, payload: bytes) -> None:
+    if stdin is None:
+        return
+    try:
+        stdin.write(payload)
+        await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        try:
+            stdin.close()
+            await stdin.wait_closed()
+        except Exception:
+            pass
+
+
+async def _read_stream_incremental(
+    stream: asyncio.StreamReader | None,
+    chunks: list[bytes],
+    *,
+    max_bytes: int,
+    on_chunk: Callable[[bytes], None] | None = None,
+) -> None:
+    """Drain stream incrementally while bounding retained memory so pipes never block."""
+    if stream is None:
+        return
+    retained = 0
+    try:
+        while True:
+            data = await stream.read(16384)
+            if not data:
+                break
+            if retained < max_bytes:
+                room = max_bytes - retained
+                piece = data if len(data) <= room else data[:room]
+                chunks.append(piece)
+                retained += len(piece)
+            if on_chunk is not None:
+                on_chunk(data)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
 class BaseCLIAgent:
-    """Execute a configured CLI command and parse its output."""
+    """Execute a configured CLI command with incremental streaming, heartbeats, and tree cleanup."""
 
     enforcement_kind: str = "unverified"
 
@@ -146,15 +201,17 @@ class BaseCLIAgent:
         files: Sequence[str],
         images: Sequence[str],
         run_options: CLIRunOptions | None = None,
+        timeout_override: int | None = None,
+        partial_state: dict[str, Any] | None = None,
+        progress_callback: ProgressCallback | None = None,
     ) -> AgentOutput:
-        # Files and images are already referenced in the prompt by the tool; they are
-        # accepted here only to keep parity with SimpleTool callers.
         _ = (files, images)
         command = self._build_command(role=role, system_prompt=system_prompt, run_options=run_options)
         env = self._build_environment()
         command = resolve_executable_command(command, self.client.name)
 
         sanitized_command = list(command)
+        effective_timeout = int(timeout_override) if timeout_override and timeout_override > 0 else self.client.timeout_seconds
 
         if run_options and run_options.working_directory:
             cwd = str(run_options.working_directory)
@@ -164,8 +221,6 @@ class BaseCLIAgent:
             cwd = None
 
         limit = DEFAULT_STREAM_LIMIT
-        stdout_text = ""
-        stderr_text = ""
         output_file_content: str | None = None
         start_time = time.monotonic()
 
@@ -206,32 +261,97 @@ class BaseCLIAgent:
         except OSError as exc:
             raise CLIAgentError(f"Failed to launch CLI '{self.client.name}': {exc}") from exc
 
+        stdout_chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        event_counter = {"bytes": 0, "steps": 0}
+
+        def _on_stdout_chunk(chunk: bytes) -> None:
+            event_counter["bytes"] += len(chunk)
+            event_counter["steps"] += chunk.count(b"\n")
+
+        writer_task = asyncio.create_task(_write_stdin_safe(process.stdin, prompt.encode("utf-8")))
+        stdout_task = asyncio.create_task(
+            _read_stream_incremental(process.stdout, stdout_chunks, max_bytes=limit, on_chunk=_on_stdout_chunk)
+        )
+        stderr_task = asyncio.create_task(
+            _read_stream_incremental(process.stderr, stderr_chunks, max_bytes=limit)
+        )
+
+        async def _heartbeat() -> None:
+            if progress_callback is None:
+                return
+            tick = 0
+            while True:
+                await asyncio.sleep(15.0)
+                tick += 1
+                elapsed = int(time.monotonic() - start_time)
+                try:
+                    await progress_callback(
+                        float(tick),
+                        f"CLI '{self.client.name}' running ({elapsed}s, {event_counter['steps']} events)",
+                    )
+                except Exception:
+                    pass
+
+        heartbeat_task = asyncio.create_task(_heartbeat()) if progress_callback is not None else None
+
+        def _collect_partial() -> tuple[str, str, dict[str, Any]]:
+            out_txt = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+            err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            try:
+                p_meta = self._parser.parse_partial_metadata(out_txt, err_txt)
+            except Exception:
+                p_meta = {}
+            if isinstance(partial_state, dict):
+                partial_state["stdout"] = out_txt
+                partial_state["stderr"] = err_txt
+                partial_state["parsed_metadata"] = p_meta
+            return out_txt, err_txt, p_meta
+
+        async def _cancel_helpers() -> None:
+            tasks = [t for t in (heartbeat_task, writer_task, stdout_task, stderr_task) if t is not None]
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         try:
-            stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                process.communicate(prompt.encode("utf-8")),
-                timeout=self.client.timeout_seconds,
+            await asyncio.wait_for(
+                asyncio.gather(writer_task, stdout_task, stderr_task, process.wait()),
+                timeout=effective_timeout,
             )
         except asyncio.TimeoutError as exc:
             await terminate_process_tree(process)
+            await _cancel_helpers()
+            out_txt, err_txt, p_meta = _collect_partial()
             raise CLIAgentError(
-                f"CLI '{self.client.name}' timed out after {self.client.timeout_seconds} seconds",
+                f"CLI '{self.client.name}' timed out after {effective_timeout} seconds",
                 returncode=None,
+                stdout=out_txt,
+                stderr=err_txt,
+                partial_metadata=p_meta,
             ) from exc
         except asyncio.CancelledError:
             await terminate_process_tree(process)
+            await _cancel_helpers()
+            _collect_partial()
             raise
+        finally:
+            if heartbeat_task is not None and not heartbeat_task.done():
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         duration = time.monotonic() - start_time
         return_code = process.returncode
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
 
         if output_file_path and output_file_path.exists():
             output_file_content = output_file_path.read_text(encoding="utf-8", errors="replace")
             if self.client.output_to_file and self.client.output_to_file.cleanup:
                 try:
                     output_file_path.unlink()
-                except OSError:  # pragma: no cover - best effort cleanup
+                except OSError:
                     pass
 
             if output_file_content and not stdout_text.strip():
@@ -250,21 +370,25 @@ class BaseCLIAgent:
                 return recovered
 
         if return_code != 0:
+            p_meta = self._parser.parse_partial_metadata(stdout_text, stderr_text)
             raise CLIAgentError(
                 f"CLI '{self.client.name}' exited with status {return_code}",
                 returncode=return_code,
                 stdout=stdout_text,
                 stderr=stderr_text,
+                partial_metadata=p_meta,
             )
 
         try:
             parsed = self._parser.parse(stdout_text, stderr_text)
         except ParserError as exc:
+            p_meta = self._parser.parse_partial_metadata(stdout_text, stderr_text)
             raise CLIAgentError(
                 f"Failed to parse output from CLI '{self.client.name}': {exc}",
                 returncode=return_code,
                 stdout=stdout_text,
                 stderr=stderr_text,
+                partial_metadata=p_meta,
             ) from exc
 
         return AgentOutput(

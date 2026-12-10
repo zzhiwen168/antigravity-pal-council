@@ -510,7 +510,7 @@ def record_cli_usage(
         rec["status"] = "error" if status == "error" else "ok"
         rec["error"] = _redact_secrets(str(error or ""))[:140]
 
-        if isinstance(usage, dict) and status != "error":
+        if isinstance(usage, dict):
             in_tok = _safe_nonneg_int(usage.get("input_tokens"))
             out_tok = _safe_nonneg_int(usage.get("output_tokens"))
             cached_tok = _safe_nonneg_int(usage.get("cached_tokens")) or 0

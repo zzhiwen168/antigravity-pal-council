@@ -50,12 +50,22 @@ def _normalize_codex_usage(raw_usage: dict[str, Any]) -> dict[str, int]:
     return normalized
 
 
+def _accumulate_usage(acc: dict[str, int] | None, nxt: dict[str, int]) -> dict[str, int]:
+    if not acc:
+        return dict(nxt)
+    merged = dict(acc)
+    for k in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "total_tokens"):
+        if k in nxt:
+            merged[k] = merged.get(k, 0) + nxt[k]
+    return merged
+
+
 class CodexJSONLParser(BaseParser):
     """Parse stdout emitted by `codex exec --json`."""
 
     name = "codex_jsonl"
 
-    def parse(self, stdout: str, stderr: str) -> ParsedCLIResponse:
+    def _scan_events(self, stdout: str, stderr: str) -> tuple[list[str], list[str], dict[str, Any]]:
         lines = [line.strip() for line in (stdout or "").splitlines() if line.strip()]
         events: list[dict[str, Any]] = []
         agent_messages: list[str] = []
@@ -141,15 +151,8 @@ class CodexJSONLParser(BaseParser):
                     raw_usage = turn_usage
                     normalized = _normalize_codex_usage(turn_usage)
                     if normalized:
-                        usage = normalized
+                        usage = _accumulate_usage(usage, normalized)
 
-        if not agent_messages and errors:
-            agent_messages.extend(errors)
-
-        if not agent_messages:
-            raise ParserError("Codex CLI JSONL output did not include an agent_message item")
-
-        content = "\n\n".join(agent_messages).strip()
         metadata: dict[str, Any] = {
             "events": events,
             "commands_executed": commands_executed,
@@ -168,4 +171,23 @@ class CodexJSONLParser(BaseParser):
         if stderr and stderr.strip():
             metadata["stderr"] = stderr.strip()
 
+        return agent_messages, errors, metadata
+
+    def parse(self, stdout: str, stderr: str) -> ParsedCLIResponse:
+        agent_messages, errors, metadata = self._scan_events(stdout, stderr)
+        if not agent_messages and errors:
+            agent_messages.extend(errors)
+
+        if not agent_messages:
+            raise ParserError("Codex CLI JSONL output did not include an agent_message item")
+
+        content = "\n\n".join(agent_messages).strip()
         return ParsedCLIResponse(content=content, metadata=metadata)
+
+    def parse_partial_metadata(self, stdout: str, stderr: str) -> dict[str, Any]:
+        """Extract partial commands, file changes, model, and usage even when no final agent_message arrived."""
+        agent_messages, _errors, metadata = self._scan_events(stdout, stderr)
+        metadata.pop("events", None)
+        if agent_messages:
+            metadata["partial_messages_count"] = len(agent_messages)
+        return metadata

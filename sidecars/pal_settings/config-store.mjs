@@ -42,6 +42,7 @@ export const ENV_KEYS = [
   'PAL_CLI_DEFAULT_SANDBOX',
   'PAL_CLI_ALLOW_WRITE',
   'PAL_CLI_DEFAULT_MODEL',
+  'PAL_CLI_TIMEOUT_SECONDS',
   'PAL_CLI_ALLOWED_ROOTS',
   'DISABLED_TOOLS',
   'LOG_LEVEL',
@@ -180,6 +181,7 @@ export function readEnvConfig(serverDir) {
   if (!env.PAL_PREFERRED_CLI) env.PAL_PREFERRED_CLI = 'codex';
   if (!env.PAL_CLI_DEFAULT_SANDBOX) env.PAL_CLI_DEFAULT_SANDBOX = 'read-only';
   if (!env.PAL_CLI_ALLOW_WRITE) env.PAL_CLI_ALLOW_WRITE = 'true';
+  if (!env.PAL_CLI_TIMEOUT_SECONDS) env.PAL_CLI_TIMEOUT_SECONDS = '1800';
   if (!env.LOG_LEVEL) env.LOG_LEVEL = 'INFO';
   if (!env.PAL_LOG_PROMPT_PREVIEW) env.PAL_LOG_PROMPT_PREVIEW = 'false';
   return { envPath, env, revision: computeRevision(raw), rawParsed: parsed };

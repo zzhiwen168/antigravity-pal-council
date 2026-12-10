@@ -835,11 +835,17 @@ async def handle_call_tool(name: str, arguments: dict[str, Any]) -> list[TextCon
             # Consensus tool handles its own model configuration validation
             # No special handling needed at server level
 
-            # Skip model resolution for tools that don't require models (e.g., planner)
+            # Skip model resolution for tools that don't require models (e.g., clink, consensus, planner)
             if not tool.requires_model():
                 logger.debug(f"Tool {name} doesn't require model resolution - skipping model validation")
                 # Execute tool directly without model context
                 _tool_result = await tool.execute(arguments)
+                logger.info(f"Tool '{name}' execution completed")
+                try:
+                    mcp_activity_logger = logging.getLogger("mcp_activity")
+                    mcp_activity_logger.info(f"TOOL_COMPLETED: {name}")
+                except Exception:
+                    pass
                 return _tool_result
 
             # Handle auto mode at MCP boundary - resolve to specific model

@@ -808,6 +808,88 @@ class TestClinkSecurityAuditAndLifecycle(unittest.TestCase):
         self.assertEqual(len(tool.consolidated_findings.findings), 1)
         self.assertNotIn("stale", out[0].text)
 
+    def test_cancelled_clink_records_telemetry_and_partial_usage(self):
+        from clink.audit import get_cli_timeout_seconds
+        from clink.models import ResolvedCLIClient, ResolvedCLIRole
+        from tools.clink import CLinkTool
+
+        # Verify generous default timeout (1800s) and clamping (60..7200)
+        _set_test_env({})
+        self.assertEqual(get_cli_timeout_seconds(), 1800)
+        _set_test_env({"PAL_CLI_TIMEOUT_SECONDS": "2400"})
+        self.assertEqual(get_cli_timeout_seconds(), 2400)
+        _set_test_env({"PAL_CLI_TIMEOUT_SECONDS": "10"})
+        self.assertEqual(get_cli_timeout_seconds(), 60)
+
+        log_path = Path(self.tmp.name) / "clink_cancel_usage.jsonl"
+        os.environ["PAL_USAGE_LOG_PATH"] = str(log_path)
+        try:
+            emitter = Path(self.tmp.name) / "emit_then_sleep.py"
+            emitter.write_text(
+                (
+                    "import json, sys, time\n"
+                    "print(json.dumps({'type':'thread.started','model':'gpt-5.2'}), flush=True)\n"
+                    "print(json.dumps({'type':'item.completed','item':{'type':'command_execution','command':'git status','exit_code':0,'status':'completed'}}), flush=True)\n"
+                    "print(json.dumps({'type':'turn.completed','usage':{'input_tokens':1500,'cached_input_tokens':500,'output_tokens':120}}), flush=True)\n"
+                    "time.sleep(60)\n"
+                ),
+                encoding="utf-8",
+            )
+            prompt_file = Path(self.tmp.name) / "p.txt"
+            prompt_file.write_text("review", encoding="utf-8")
+            role = ResolvedCLIRole(name="default", prompt_path=prompt_file, role_args=[])
+            fake_client = ResolvedCLIClient(
+                name="codex",
+                executable=[sys.executable, str(emitter)],
+                working_dir=Path(self.tmp.name),
+                internal_args=[],
+                config_args=[],
+                env={},
+                timeout_seconds=1800,
+                parser="codex_jsonl",
+                runner="codex",
+                roles={"default": role},
+            )
+
+            tool = CLinkTool()
+            _set_test_env({"PAL_CLI_ALLOW_WRITE": "true", "DEFAULT_REASONING_EFFORT": "xhigh"})
+
+            async def _run_and_cancel():
+                with patch.object(tool._registry, "get_client", return_value=fake_client):
+                    task = asyncio.create_task(
+                        tool.execute(
+                            {
+                                "cli_name": "codex",
+                                "working_directory": str(self.tmp.name),
+                                "sandbox_mode": "read-only",
+                                "prompt": "check repo",
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.5)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+
+            asyncio.run(_run_and_cancel())
+
+            lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").strip().splitlines()]
+            self.assertEqual(len(lines), 1)
+            rec = lines[0]
+            self.assertEqual(rec["provider"], "cli:codex")
+            self.assertEqual(rec["tool_name"], "clink")
+            self.assertEqual(rec["status"], "error")
+            self.assertIn("Cancelled by MCP client", rec["error"])
+            self.assertEqual(rec["model_used"], "gpt-5.2")
+            self.assertEqual(rec["reasoning_effort"], "xhigh")
+            self.assertEqual(rec["input_tokens"], 1500)
+            self.assertEqual(rec["cached_tokens"], 500)
+            self.assertEqual(rec["output_tokens"], 120)
+            self.assertEqual(rec["total_tokens"], 1620)
+            self.assertEqual(rec["usage_source"], "api")
+        finally:
+            os.environ.pop("PAL_USAGE_LOG_PATH", None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

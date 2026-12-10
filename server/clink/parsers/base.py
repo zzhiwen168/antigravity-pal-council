@@ -25,3 +25,8 @@ class BaseParser:
 
     def parse(self, stdout: str, stderr: str) -> ParsedCLIResponse:
         raise NotImplementedError("Parsers must implement parse()")
+
+    def parse_partial_metadata(self, stdout: str, stderr: str) -> dict[str, Any]:
+        """Best-effort metadata/usage/audit extraction from partial stdout/stderr after cancel or timeout."""
+        _ = (stdout, stderr)
+        return {}

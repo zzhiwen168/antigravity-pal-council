@@ -71,6 +71,18 @@ def get_default_cli_sandbox() -> str:
     return "read-only"
 
 
+def get_cli_timeout_seconds(fallback: int = 1800) -> int:
+    """Return configured CLI execution timeout in seconds (60..7200, default 1800 = 30 min)."""
+    raw = str(get_env("PAL_CLI_TIMEOUT_SECONDS", "") or "").strip()
+    if not raw:
+        return max(60, min(7200, int(fallback)))
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return max(60, min(7200, int(fallback)))
+    return max(60, min(7200, parsed))
+
+
 def get_allowed_cli_roots() -> list[Path]:
     raw = str(get_env("PAL_CLI_ALLOWED_ROOTS", "") or "").strip()
     if not raw:

@@ -695,7 +695,11 @@
               <span>CLI 默认模型覆盖 (<code>PAL_CLI_DEFAULT_MODEL</code>，可选)</span>
               <input type="text" id="env-PAL_CLI_DEFAULT_MODEL" placeholder="留空跟随 CLI 默认配置（如 gpt-5.2）" />
             </label>
-            <label class="field span-2">
+            <label class="field">
+              <span>CLI 超时秒数 (<code>PAL_CLI_TIMEOUT_SECONDS</code>，默认 1800 秒)</span>
+              <input type="number" id="env-PAL_CLI_TIMEOUT_SECONDS" min="60" max="7200" step="60" placeholder="1800（30 分钟，适合长思考 CLI）" />
+            </label>
+            <label class="field">
               <span>允许的 CLI 工作区根目录白名单 (<code>PAL_CLI_ALLOWED_ROOTS</code>，可选，英文逗号分隔)</span>
               <input type="text" id="env-PAL_CLI_ALLOWED_ROOTS" placeholder="留空不限目录（始终拒绝磁盘根目录）；填路径后仅允许在这些目录下启动 CLI" />
             </label>

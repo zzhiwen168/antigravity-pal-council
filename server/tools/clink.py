@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from clink.audit import (
     build_audit_trail,
     capture_git_snapshot,
     diff_git_snapshots,
+    get_cli_timeout_seconds,
     resolve_cli_reasoning_effort,
     resolve_sandbox_mode,
     validate_model_override,
@@ -284,8 +286,22 @@ class CLinkTool(SimpleTool):
         agent = create_agent(client_config)
         enforcement_kind = getattr(agent, "enforcement_kind", "unverified")
         audit_dir = resolved_wd or client_config.working_dir
+        effective_timeout = get_cli_timeout_seconds(client_config.timeout_seconds)
         before_snapshot = capture_git_snapshot(audit_dir)
 
+        logger.info(
+            "clink starting cli=%s role=%s sandbox=%s model=%s effort=%s timeout=%ds cwd=%s",
+            client_config.name,
+            role_config.name,
+            effective_sandbox,
+            model_override or "(cli-default)",
+            reasoning_effort or "",
+            effective_timeout,
+            str(audit_dir) if audit_dir else "(none)",
+        )
+
+        progress_cb = self._build_mcp_progress_callback()
+        partial_state: dict[str, Any] = {}
         _cli_started = _time.perf_counter()
         try:
             result = await agent.run(
@@ -295,10 +311,17 @@ class CLinkTool(SimpleTool):
                 files=absolute_file_paths,
                 images=images,
                 run_options=run_options,
+                timeout_override=effective_timeout,
+                partial_state=partial_state,
+                progress_callback=progress_cb,
             )
-        except CLIAgentError as exc:
+        except asyncio.CancelledError:
+            elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
             after_snapshot = capture_git_snapshot(audit_dir)
             fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
+            partial_meta = partial_state.get("parsed_metadata") if isinstance(partial_state.get("parsed_metadata"), dict) else {}
+            partial_usage = partial_meta.get("usage") if isinstance(partial_meta.get("usage"), dict) else None
+            effective_model = str(partial_meta.get("model_used") or model_override or client_config.name)
             audit_trail = build_audit_trail(
                 cli_name=client_config.name,
                 role_name=role_config.name,
@@ -306,19 +329,68 @@ class CLinkTool(SimpleTool):
                 requested_sandbox=requested_sandbox,
                 effective_sandbox=effective_sandbox,
                 enforcement_kind=enforcement_kind,
-                model_used=model_override or client_config.name,
+                model_used=effective_model,
                 reasoning_effort=reasoning_effort,
-                return_code=exc.returncode,
-                parsed_metadata=None,
+                return_code=None,
+                parsed_metadata=partial_meta,
                 fs_diff=fs_diff,
+            )
+            logger.warning(
+                "clink cancelled by MCP client after %.1fs (cli=%s, model=%s, sandbox=%s, cmds=%d, observed_changes=%d)",
+                elapsed_ms / 1000.0,
+                client_config.name,
+                effective_model,
+                effective_sandbox,
+                audit_trail.get("commands_executed_count", 0),
+                audit_trail.get("total_observed_changes", 0),
             )
             record_cli_usage(
                 cli_name=client_config.name,
-                model_used=model_override or client_config.name,
+                model_used=effective_model,
                 reasoning_effort=reasoning_effort or "",
-                latency_ms=int((_time.perf_counter() - _cli_started) * 1000),
+                latency_ms=elapsed_ms,
+                status="error",
+                error=f"Cancelled by MCP client after {elapsed_ms / 1000.0:.1f}s (likely host MCP timeout)",
+                usage=partial_usage,
+            )
+            raise
+        except CLIAgentError as exc:
+            elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
+            after_snapshot = capture_git_snapshot(audit_dir)
+            fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
+            partial_meta = exc.partial_metadata if isinstance(getattr(exc, "partial_metadata", None), dict) else {}
+            partial_usage = partial_meta.get("usage") if isinstance(partial_meta.get("usage"), dict) else None
+            effective_model = str(partial_meta.get("model_used") or model_override or client_config.name)
+            audit_trail = build_audit_trail(
+                cli_name=client_config.name,
+                role_name=role_config.name,
+                working_directory=audit_dir,
+                requested_sandbox=requested_sandbox,
+                effective_sandbox=effective_sandbox,
+                enforcement_kind=enforcement_kind,
+                model_used=effective_model,
+                reasoning_effort=reasoning_effort,
+                return_code=exc.returncode,
+                parsed_metadata=partial_meta,
+                fs_diff=fs_diff,
+            )
+            logger.warning(
+                "clink failed after %.1fs (cli=%s, model=%s, rc=%s, observed_changes=%d): %s",
+                elapsed_ms / 1000.0,
+                client_config.name,
+                effective_model,
+                exc.returncode,
+                audit_trail.get("total_observed_changes", 0),
+                exc,
+            )
+            record_cli_usage(
+                cli_name=client_config.name,
+                model_used=effective_model,
+                reasoning_effort=reasoning_effort or "",
+                latency_ms=elapsed_ms,
                 status="error",
                 error=str(exc),
+                usage=partial_usage,
             )
             metadata = self._build_error_metadata(client_config, exc)
             metadata["audit_trail"] = audit_trail
@@ -327,6 +399,7 @@ class CLinkTool(SimpleTool):
                 metadata=metadata,
             )
 
+        elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
         after_snapshot = capture_git_snapshot(audit_dir)
         fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
 
@@ -347,11 +420,21 @@ class CLinkTool(SimpleTool):
             fs_diff=fs_diff,
         )
 
+        logger.info(
+            "clink completed cli=%s model=%s sandbox=%s latency_ms=%d cmds=%d observed_changes=%d",
+            client_config.name,
+            effective_model,
+            effective_sandbox,
+            elapsed_ms,
+            audit_trail.get("commands_executed_count", 0),
+            audit_trail.get("total_observed_changes", 0),
+        )
+
         record_cli_usage(
             cli_name=client_config.name,
             model_used=effective_model,
             reasoning_effort=reasoning_effort or "",
-            latency_ms=int((_time.perf_counter() - _cli_started) * 1000),
+            latency_ms=elapsed_ms,
             status="ok",
             usage=_cli_usage,
         )
@@ -580,6 +663,45 @@ class CLinkTool(SimpleTool):
     def _raise_tool_error(self, message: str, metadata: dict[str, Any] | None = None) -> None:
         error_output = ToolOutput(status="error", content=message, content_type="text", metadata=metadata)
         raise ToolExecutionError(error_output.model_dump_json())
+
+    @staticmethod
+    def _build_mcp_progress_callback():
+        """Return an async progress notifier when invoked inside an active MCP request with a progressToken."""
+        try:
+            import sys
+
+            srv = None
+            for mod_name in ("__main__", "server"):
+                mod = sys.modules.get(mod_name)
+                cand = getattr(mod, "server", None) if mod is not None else None
+                if cand is not None and hasattr(cand, "request_context"):
+                    srv = cand
+                    break
+            if srv is None:
+                return None
+
+            req_ctx = getattr(srv, "request_context", None)
+            if req_ctx is None:
+                return None
+            meta = getattr(req_ctx, "meta", None)
+            token = getattr(meta, "progressToken", None) if meta is not None else None
+            session = getattr(req_ctx, "session", None)
+            if token is None or session is None:
+                return None
+
+            async def _notify(progress: float, message: str) -> None:
+                try:
+                    await session.send_progress_notification(
+                        progress_token=token,
+                        progress=progress,
+                        message=message,
+                    )
+                except Exception:
+                    pass
+
+            return _notify
+        except Exception:
+            return None
 
     def _agent_capabilities_guidance(
         self,
