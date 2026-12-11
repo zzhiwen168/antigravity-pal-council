@@ -14,11 +14,12 @@ from pydantic import BaseModel, Field
 
 from clink import get_registry
 from clink.agents import AgentOutput, CLIAgentError, create_agent
+from clink.agents.base import shielded_cancel_scope
 from clink.audit import (
     VALID_CLI_EFFORTS,
     VALID_SANDBOX_MODES,
     build_audit_trail,
-    capture_git_snapshot,
+    capture_git_snapshot_async,
     diff_git_snapshots,
     get_cli_timeout_seconds,
     resolve_cli_reasoning_effort,
@@ -287,7 +288,7 @@ class CLinkTool(SimpleTool):
         enforcement_kind = getattr(agent, "enforcement_kind", "unverified")
         audit_dir = resolved_wd or client_config.working_dir
         effective_timeout = get_cli_timeout_seconds(client_config.timeout_seconds)
-        before_snapshot = capture_git_snapshot(audit_dir)
+        before_snapshot = await capture_git_snapshot_async(audit_dir)
 
         logger.info(
             "clink starting cli=%s role=%s sandbox=%s model=%s effort=%s timeout=%ds cwd=%s",
@@ -317,7 +318,17 @@ class CLinkTool(SimpleTool):
             )
         except asyncio.CancelledError:
             elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
-            after_snapshot = capture_git_snapshot(audit_dir)
+            try:
+                with shielded_cancel_scope():
+                    after_snapshot = await capture_git_snapshot_async(audit_dir, timeout=2.0)
+            except Exception as snap_exc:
+                after_snapshot = {
+                    "available": False,
+                    "reason": type(snap_exc).__name__,
+                    "entries": {},
+                    "hashes": {},
+                    "dirty": False,
+                }
             fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
             partial_meta = partial_state.get("parsed_metadata") if isinstance(partial_state.get("parsed_metadata"), dict) else {}
             partial_usage = partial_meta.get("usage") if isinstance(partial_meta.get("usage"), dict) else None
@@ -356,7 +367,7 @@ class CLinkTool(SimpleTool):
             raise
         except CLIAgentError as exc:
             elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
-            after_snapshot = capture_git_snapshot(audit_dir)
+            after_snapshot = await capture_git_snapshot_async(audit_dir)
             fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
             partial_meta = exc.partial_metadata if isinstance(getattr(exc, "partial_metadata", None), dict) else {}
             partial_usage = partial_meta.get("usage") if isinstance(partial_meta.get("usage"), dict) else None
@@ -400,7 +411,7 @@ class CLinkTool(SimpleTool):
             )
 
         elapsed_ms = int((_time.perf_counter() - _cli_started) * 1000)
-        after_snapshot = capture_git_snapshot(audit_dir)
+        after_snapshot = await capture_git_snapshot_async(audit_dir)
         fs_diff = diff_git_snapshots(before_snapshot, after_snapshot)
 
         _parsed_meta = result.parsed.metadata if isinstance(getattr(result.parsed, "metadata", None), dict) else {}

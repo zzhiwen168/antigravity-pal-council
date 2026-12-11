@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shlex
 import shutil
 import signal
+import subprocess
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -98,43 +100,56 @@ def resolve_executable_command(command: Sequence[str], cli_name: str) -> list[st
     return [resolved, *args]
 
 
+def shielded_cancel_scope():
+    """Shield async cleanup from an already-cancelled anyio CancelScope (used by MCP stdio servers)."""
+    try:
+        import anyio
+
+        return anyio.CancelScope(shield=True)
+    except Exception:
+        return contextlib.nullcontext()
+
+
 async def terminate_process_tree(process: asyncio.subprocess.Process) -> None:
     """Terminate the CLI subprocess AND all of its descendant child processes."""
     pid = process.pid
     if pid is None:
         return
 
-    try:
-        if os.name == "nt":
-            try:
-                killer = await asyncio.create_subprocess_exec(
-                    "taskkill",
-                    "/PID",
-                    str(pid),
-                    "/T",
-                    "/F",
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await asyncio.wait_for(killer.wait(), timeout=5.0)
-            except Exception:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-        else:
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-    finally:
+    with shielded_cancel_scope():
         try:
-            await asyncio.wait_for(process.wait(), timeout=5.0)
-        except Exception:
-            pass
+            if os.name == "nt":
+                try:
+                    killer = await asyncio.create_subprocess_exec(
+                        "taskkill",
+                        "/PID",
+                        str(pid),
+                        "/T",
+                        "/F",
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    await asyncio.wait_for(killer.wait(), timeout=5.0)
+                except Exception:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+            else:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+        finally:
+            try:
+                await asyncio.wait_for(process.wait(), timeout=5.0)
+            except Exception:
+                pass
 
 
 async def _write_stdin_safe(stdin: asyncio.StreamWriter | None, payload: bytes) -> None:
@@ -251,7 +266,9 @@ class BaseCLIAgent:
             "limit": limit,
             "env": env,
         }
-        if os.name != "nt":
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        else:
             popen_kwargs["start_new_session"] = True
 
         try:
@@ -332,14 +349,16 @@ class BaseCLIAgent:
                 partial_metadata=p_meta,
             ) from exc
         except asyncio.CancelledError:
-            await terminate_process_tree(process)
-            await _cancel_helpers()
+            with shielded_cancel_scope():
+                await terminate_process_tree(process)
+                await _cancel_helpers()
             _collect_partial()
             raise
         finally:
             if heartbeat_task is not None and not heartbeat_task.done():
                 heartbeat_task.cancel()
-                await asyncio.gather(heartbeat_task, return_exceptions=True)
+                with shielded_cancel_scope():
+                    await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         duration = time.monotonic() - start_time
         return_code = process.returncode

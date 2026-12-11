@@ -12,9 +12,12 @@ Provides defense-in-depth around external CLI executions (Codex / Claude / Gemin
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import os
 import re
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -234,36 +237,212 @@ def _parse_porcelain_lines(raw_output: str) -> dict[str, str]:
     return entries
 
 
-def capture_git_snapshot(cwd: Path | None) -> dict[str, Any]:
+def _create_windows_kill_job() -> int | None:
+    """Create a Windows Job Object configured with KILL_ON_JOB_CLOSE so grandchildren die atomically."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount",
+                "WriteOperationCount",
+                "OtherOperationCount",
+                "ReadTransferCount",
+                "WriteTransferCount",
+                "OtherTransferCount",
+            )]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job,
+            9,  # JobObjectExtendedLimitInformation
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _assign_proc_to_windows_job(job: int | None, proc: subprocess.Popen[str]) -> bool:
+    if not job or os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        handle = getattr(proc, "_handle", None)
+        if handle is None:
+            return False
+        return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(int(handle))))
+    except Exception:
+        return False
+
+
+def _close_windows_job(job: int | None, *, terminate: bool = False) -> None:
+    if not job or os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        if terminate:
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            kernel32.TerminateJobObject(wintypes.HANDLE(job), 1)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
+
+def _kill_popen_tree(proc: subprocess.Popen[str], *, job: int | None = None) -> None:
+    """Terminate a synchronous Popen process AND any descendant processes (e.g. Git for Windows wrapper)."""
+    if job is not None:
+        _close_windows_job(job, terminate=True)
+
+    pid = getattr(proc, "pid", None)
+    if pid is None:
+        return
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                return
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def _run_git_command(args: list[str], cwd: Path, *, timeout: float = 5.0) -> tuple[int | None, str, str]:
+    """Run a non-interactive git command safely without inheriting parent stdin or leaking child handles."""
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "never"
+
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    cmd = ["git", *args]
+    job = _create_windows_kill_job()
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    if job is not None and not _assign_proc_to_windows_job(job, proc):
+        _close_windows_job(job, terminate=False)
+        job = None
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        _kill_popen_tree(proc, job=job)
+        job = None
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        # Do NOT call blocking stream.close() here: if any reader thread still holds the
+        # TextIOWrapper buffer lock, close() would block and stall the timeout return.
+        try:
+            proc.communicate(timeout=1.0)
+        except Exception:
+            pass
+        raise
+    finally:
+        if job is not None:
+            _close_windows_job(job, terminate=False)
+
+
+def capture_git_snapshot(cwd: Path | None, *, timeout: float = 5.0) -> dict[str, Any]:
     """Capture tracked + untracked git status and dirty file fingerprints for independent FS audit."""
     if cwd is None:
         return {"available": False, "reason": "no_working_directory", "entries": {}, "hashes": {}, "dirty": False}
 
     try:
-        top = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if top.returncode != 0 or not top.stdout.strip():
+        top_rc, top_out, _ = _run_git_command(["rev-parse", "--show-toplevel"], cwd, timeout=timeout)
+        if top_rc != 0 or not top_out.strip():
             return {"available": False, "reason": "not_a_git_repo", "entries": {}, "hashes": {}, "dirty": False}
-        repo_root = Path(top.stdout.strip())
+        repo_root = Path(top_out.strip())
 
-        st = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-uall"],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if st.returncode != 0:
+        st_rc, st_out, _ = _run_git_command(["status", "--porcelain=v1", "-uall"], cwd, timeout=timeout)
+        if st_rc != 0:
             return {"available": False, "reason": "git_status_failed", "entries": {}, "hashes": {}, "dirty": False}
 
-        entries = _parse_porcelain_lines(st.stdout)
+        entries = _parse_porcelain_lines(st_out)
         hashes: dict[str, str | None] = {}
         for idx, rel_path in enumerate(sorted(entries.keys())):
             if idx >= _MAX_DIRTY_HASH_FILES:
@@ -280,6 +459,11 @@ def capture_git_snapshot(cwd: Path | None) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("Git snapshot skipped for %s: %s", cwd, exc)
         return {"available": False, "reason": type(exc).__name__, "entries": {}, "hashes": {}, "dirty": False}
+
+
+async def capture_git_snapshot_async(cwd: Path | None, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Run capture_git_snapshot off the asyncio event loop so MCP heartbeats and I/O never stall."""
+    return await asyncio.to_thread(capture_git_snapshot, cwd, timeout=timeout)
 
 
 def diff_git_snapshots(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:

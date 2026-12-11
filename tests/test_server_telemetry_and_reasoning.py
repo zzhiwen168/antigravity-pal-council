@@ -890,6 +890,149 @@ class TestClinkSecurityAuditAndLifecycle(unittest.TestCase):
         finally:
             os.environ.pop("PAL_USAGE_LOG_PATH", None)
 
+    def test_git_snapshot_does_not_deadlock_with_blocked_stdin_pipe(self):
+        import subprocess
+
+        repo = Path(self.tmp.name) / "stdin_pipe_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=str(repo), stdin=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=str(repo), stdin=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "config", "user.name", "CI"], cwd=str(repo), stdin=subprocess.DEVNULL, check=True)
+        (repo / "README.md").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "add", "README.md"], cwd=str(repo), stdin=subprocess.DEVNULL, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), stdin=subprocess.DEVNULL, check=True)
+
+        child_code = (
+            "import json, sys, threading, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(SERVER_DIR)!r})\n"
+            "from clink.audit import capture_git_snapshot\n"
+            "threading.Thread(target=sys.stdin.readline, daemon=True).start()\n"
+            "time.sleep(0.15)\n"
+            "snap = capture_git_snapshot(Path(sys.argv[1]))\n"
+            "print(json.dumps({'available': snap['available'], 'dirty': snap['dirty']}), flush=True)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(repo)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Deliberately keep proc.stdin open and idle to emulate an active MCP stdio server ReadFile(stdin)
+            t0 = time.monotonic()
+            line = ""
+            assert proc.stdout is not None
+            # Wait for child to finish while stdin remains open
+            proc.wait(timeout=10)
+            elapsed = time.monotonic() - t0
+            line = proc.stdout.read().strip()
+            err = proc.stderr.read().strip() if proc.stderr else ""
+            self.assertEqual(proc.returncode, 0, f"Child failed: {err}")
+            self.assertLess(elapsed, 8.0, f"capture_git_snapshot stalled for {elapsed:.2f}s")
+            payload = json.loads(line)
+            self.assertTrue(payload["available"])
+            self.assertFalse(payload["dirty"])
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_anyio_cancel_scope_still_kills_cli_and_logs_usage(self):
+        try:
+            import anyio
+        except ImportError:
+            self.skipTest("anyio not installed")
+
+        from clink.models import ResolvedCLIClient, ResolvedCLIRole
+        from tools.clink import CLinkTool
+
+        log_path = Path(self.tmp.name) / "anyio_cancel_usage.jsonl"
+        pid_file = Path(self.tmp.name) / "anyio_child.pid"
+        os.environ["PAL_USAGE_LOG_PATH"] = str(log_path)
+        try:
+            emitter = Path(self.tmp.name) / "anyio_emitter.py"
+            emitter.write_text(
+                (
+                    "import json, os, sys, time\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "print(json.dumps({'type':'thread.started','model':'gpt-5.2'}), flush=True)\n"
+                    "time.sleep(60)\n"
+                ),
+                encoding="utf-8",
+            )
+            prompt_file = Path(self.tmp.name) / "p_anyio.txt"
+            prompt_file.write_text("review", encoding="utf-8")
+            role = ResolvedCLIRole(name="default", prompt_path=prompt_file, role_args=[])
+            fake_client = ResolvedCLIClient(
+                name="codex",
+                executable=[sys.executable, str(emitter)],
+                working_dir=Path(self.tmp.name),
+                internal_args=[],
+                config_args=[],
+                env={},
+                timeout_seconds=1800,
+                parser="codex_jsonl",
+                runner="codex",
+                roles={"default": role},
+            )
+            tool = CLinkTool()
+            _set_test_env({"PAL_CLI_ALLOW_WRITE": "true", "DEFAULT_REASONING_EFFORT": "xhigh"})
+
+            async def _run_in_anyio():
+                with patch.object(tool._registry, "get_client", return_value=fake_client):
+                    with anyio.CancelScope() as scope:
+                        async def _cancel_soon():
+                            await anyio.sleep(0.5)
+                            scope.cancel()
+
+                        async with anyio.create_task_group() as tg:
+                            tg.start_soon(_cancel_soon)
+                            await tool.execute(
+                                {
+                                    "cli_name": "codex",
+                                    "working_directory": str(self.tmp.name),
+                                    "sandbox_mode": "read-only",
+                                    "prompt": "inspect",
+                                }
+                            )
+
+            anyio.run(_run_in_anyio)
+
+            # 1. Verify usage record was written despite active anyio CancelScope cancellation
+            self.assertTrue(log_path.exists(), "Cancelled clink inside anyio.CancelScope did not write usage log")
+            lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").strip().splitlines()]
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(lines[0]["provider"], "cli:codex")
+            self.assertEqual(lines[0]["status"], "error")
+            self.assertIn("Cancelled by MCP client", lines[0]["error"])
+
+            # 2. Verify spawned child process was actually killed (not orphaned by unshielded await)
+            self.assertTrue(pid_file.exists(), "Emitter child did not record its PID")
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.3)
+            if os.name == "nt":
+                import ctypes
+
+                SYNCHRONIZE = 0x00100000
+                handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, child_pid)
+                if handle:
+                    wait_rc = ctypes.windll.kernel32.WaitForSingleObject(handle, 500)
+                    ctypes.windll.kernel32.CloseHandle(handle)
+                    self.assertEqual(wait_rc, 0, f"Child process {child_pid} survived anyio cancellation!")
+            else:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+        finally:
+            os.environ.pop("PAL_USAGE_LOG_PATH", None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
